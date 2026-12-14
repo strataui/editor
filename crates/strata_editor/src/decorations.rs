@@ -9,7 +9,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::language::{CompletionItem, DetectedColor, HoverInfo, InlayHint, StickyScope};
+use crate::language::{
+    CodeAction, CompletionItem, DetectedColor, HoverInfo, InlayHint, SignatureHelp, StickyScope,
+    TextEdit,
+};
 
 /// Visual kind for a gutter decoration marker on a logical line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,16 +50,36 @@ pub struct CompletionPopupState {
     pub anchor_line: usize,
     pub anchor_col: usize,
     pub items: Vec<CompletionItem>,
+    /// Optional parallel `(text_edit, additional_text_edits)` per completion item (from LSP).
+    pub item_edits: Vec<(Option<TextEdit>, Vec<TextEdit>)>,
     pub selected: usize,
 }
 
 impl CompletionPopupState {
     pub fn open(anchor_line: usize, anchor_col: usize, items: Vec<CompletionItem>) -> Self {
+        let len = items.len();
         Self {
             visible: !items.is_empty(),
             anchor_line,
             anchor_col,
             items,
+            item_edits: vec![(None, Vec::new()); len],
+            selected: 0,
+        }
+    }
+
+    pub fn open_with_edits(
+        anchor_line: usize,
+        anchor_col: usize,
+        items: Vec<CompletionItem>,
+        item_edits: Vec<(Option<TextEdit>, Vec<TextEdit>)>,
+    ) -> Self {
+        Self {
+            visible: !items.is_empty(),
+            anchor_line,
+            anchor_col,
+            items,
+            item_edits,
             selected: 0,
         }
     }
@@ -64,6 +87,7 @@ impl CompletionPopupState {
     pub fn close(&mut self) {
         self.visible = false;
         self.items.clear();
+        self.item_edits.clear();
         self.selected = 0;
     }
 
@@ -86,6 +110,14 @@ impl CompletionPopupState {
     pub fn active_item(&self) -> Option<&CompletionItem> {
         if self.visible {
             self.items.get(self.selected)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_edits(&self) -> Option<&(Option<TextEdit>, Vec<TextEdit>)> {
+        if self.visible {
+            self.item_edits.get(self.selected)
         } else {
             None
         }
@@ -117,6 +149,83 @@ impl HoverPopupState {
     }
 }
 
+/// Floating callable signature help popup state (`Ctrl+Shift+Space` / `(` / `,`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignatureHelpPopupState {
+    pub visible: bool,
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+    pub help: Option<SignatureHelp>,
+}
+
+impl SignatureHelpPopupState {
+    pub fn show(anchor_line: usize, anchor_col: usize, help: SignatureHelp) -> Self {
+        Self {
+            visible: !help.signatures.is_empty(),
+            anchor_line,
+            anchor_col,
+            help: Some(help),
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.help = None;
+    }
+}
+
+/// Interactive Code Action / Quick Fix popup state (`Ctrl+.`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeActionPopupState {
+    pub visible: bool,
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+    pub actions: Vec<CodeAction>,
+    pub selected: usize,
+}
+
+impl CodeActionPopupState {
+    pub fn open(anchor_line: usize, anchor_col: usize, actions: Vec<CodeAction>) -> Self {
+        Self {
+            visible: !actions.is_empty(),
+            anchor_line,
+            anchor_col,
+            actions,
+            selected: 0,
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.visible = false;
+        self.actions.clear();
+        self.selected = 0;
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.actions.is_empty() {
+            self.selected = (self.selected + 1) % self.actions.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.actions.is_empty() {
+            self.selected = if self.selected == 0 {
+                self.actions.len() - 1
+            } else {
+                self.selected - 1
+            };
+        }
+    }
+
+    pub fn active_action(&self) -> Option<&CodeAction> {
+        if self.visible {
+            self.actions.get(self.selected)
+        } else {
+            None
+        }
+    }
+}
+
 /// Plugin-isolated store of editor visual decorations and floating overlays.
 ///
 /// Every plugin updates its own namespace (`source`, e.g. `"git"`, `"debug"`, `"lsp"`, `"colors"`)
@@ -131,6 +240,8 @@ pub struct DecorationStore {
     active_debug_line: Option<usize>,
     pub completion: CompletionPopupState,
     pub hover: HoverPopupState,
+    pub signature_help: SignatureHelpPopupState,
+    pub code_actions: CodeActionPopupState,
 }
 
 impl DecorationStore {

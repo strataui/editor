@@ -122,7 +122,29 @@ impl Language {
 
     /// Whether this language uses a native Tree-Sitter grammar by default.
     pub const fn has_builtin_tree_sitter(self) -> bool {
-        matches!(self, Self::Rust | Self::JavaScript)
+        matches!(
+            self,
+            Self::Rust | Self::JavaScript | Self::Cpp | Self::Python
+        )
+    }
+
+    /// File extensions associated with this built-in language.
+    pub const fn file_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Rust => &["rs"],
+            Self::Python => &["py", "pyi", "pyw"],
+            Self::Json => &["json", "jsonc", "geojson"],
+            Self::Yaml => &["yml", "yaml"],
+            Self::Toml => &["toml"],
+            Self::XmlSdf => &["xml", "sdf", "urdf", "xacro", "world", "launch", "svg"],
+            Self::Cpp => &["cpp", "cc", "cxx", "hpp", "h", "hh", "hxx", "c", "c++", "ino"],
+            Self::JavaScript => &["js", "mjs", "cjs", "jsx"],
+            Self::TypeScript => &["ts", "mts", "cts", "tsx"],
+            Self::Markdown => &["md", "markdown", "mdx"],
+            Self::Shell => &["sh", "bash", "zsh", "ksh", "env"],
+            Self::Html => &["html", "htm"],
+            Self::PlainText => &["txt"],
+        }
     }
 
     /// Converts this legacy enum variant into an open [`crate::language::LanguageId`].
@@ -150,11 +172,46 @@ impl Language {
         let mut cfg = crate::language::LanguageConfig::plaintext();
         cfg.id = self.to_language_id();
         cfg.display_name = self.display_name().to_string();
+        cfg.extensions = self
+            .file_extensions()
+            .iter()
+            .map(|ext| (*ext).to_string())
+            .collect();
+        cfg.filenames = match self {
+            Self::Toml => vec!["Cargo.toml".to_string(), "Cargo.lock".to_string()],
+            Self::Shell => vec!["Makefile".to_string(), "Dockerfile".to_string()],
+            _ => Vec::new(),
+        };
         cfg.line_comment = self.line_comment_prefix().map(str::to_string);
         cfg.block_comment = self
             .block_comment_delimiters()
             .map(|(open, close)| (open.to_string(), close.to_string()));
         cfg
+    }
+}
+
+/// Registers all built-in syntax languages (including Tree-Sitter Rust, C/C++, Python, and
+/// JavaScript plus incremental multi-line lexers) onto `registry`.
+pub fn register_builtin_syntax_languages(registry: &crate::language::LanguageRegistry) {
+    let all = [
+        Language::Rust,
+        Language::Cpp,
+        Language::Python,
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::Json,
+        Language::Yaml,
+        Language::Toml,
+        Language::XmlSdf,
+        Language::Markdown,
+        Language::Shell,
+        Language::Html,
+    ];
+    for lang in all {
+        registry.register_language(
+            lang.to_language_config(),
+            std::sync::Arc::new(move || Box::new(SyntaxHighlighter::with_language(lang))),
+        );
     }
 }
 
@@ -202,6 +259,18 @@ fn create_parser_for_lang(lang: Language) -> Option<Parser> {
                 .ok()?;
             Some(parser)
         }
+        Language::Cpp => {
+            parser
+                .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                .ok()?;
+            Some(parser)
+        }
+        Language::Python => {
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .ok()?;
+            Some(parser)
+        }
         _ => None,
     }
 }
@@ -222,53 +291,104 @@ fn classify_tree_sitter_kind(kind: &str, parent_kind: &str, text: &str) -> Token
         | "string"
         | "template_string"
         | "string_content"
-        | "string_fragment" => TokenType::String,
+        | "string_fragment"
+        | "string_start"
+        | "string_end"
+        | "system_lib_string" => TokenType::String,
 
         "escape_sequence" => TokenType::StringEscape,
 
-        "integer_literal" | "float_literal" | "number" => TokenType::Number,
+        "integer_literal" | "float_literal" | "number_literal" | "number" | "integer" | "float" => {
+            TokenType::Number
+        }
 
-        "true" | "false" | "boolean_literal" => TokenType::Boolean,
+        "true" | "false" | "boolean_literal" | "True" | "False" => TokenType::Boolean,
 
-        "primitive_type" | "type_identifier" | "predefined_type" => TokenType::Type,
+        "primitive_type"
+        | "type_identifier"
+        | "predefined_type"
+        | "sized_type_specifier"
+        | "auto" => TokenType::Type,
 
-        "lifetime" | "label" => TokenType::Namespace,
+        "lifetime" | "label" | "namespace_identifier" => TokenType::Namespace,
 
-        "attribute_item" | "inner_attribute_item" | "meta_item" => TokenType::Attribute,
+        "attribute_item" | "inner_attribute_item" | "meta_item" | "decorator" => {
+            TokenType::Attribute
+        }
+
+        "#include"
+        | "#define"
+        | "#ifdef"
+        | "#ifndef"
+        | "#endif"
+        | "#if"
+        | "#else"
+        | "#elif"
+        | "#pragma"
+        | "preproc_directive" => TokenType::Macro,
 
         "identifier"
-            if parent_kind == "macro_invocation" || parent_kind == "macro_definition" =>
+            if parent_kind == "macro_invocation"
+                || parent_kind == "macro_definition"
+                || parent_kind == "preproc_def"
+                || parent_kind == "preproc_function_def" =>
         {
             TokenType::Macro
         }
 
         "identifier"
+            if parent_kind == "decorator"
+                || (parent_kind == "attribute" && text.starts_with('@')) =>
+        {
+            TokenType::Attribute
+        }
+
+        "identifier"
             if parent_kind == "call_expression"
+                || parent_kind == "call"
                 || parent_kind == "function_item"
                 || parent_kind == "function_declaration"
                 || parent_kind == "function_declarator"
+                || parent_kind == "function_definition"
                 || parent_kind == "method_definition" =>
         {
             TokenType::Function
         }
 
-        "identifier" if parent_kind == "parameter" || parent_kind == "formal_parameters" => {
+        "identifier" if parent_kind == "class_definition" => TokenType::Type,
+
+        "identifier"
+            if parent_kind == "parameter"
+                || parent_kind == "formal_parameters"
+                || parent_kind == "parameters"
+                || parent_kind == "parameter_declaration"
+                || parent_kind == "typed_parameter"
+                || parent_kind == "default_parameter" =>
+        {
             TokenType::Parameter
         }
 
-        "if" | "else" | "match" | "return" | "for" | "in" | "while" | "loop" | "break"
-        | "continue" | "try" | "catch" | "finally" | "switch" | "case" | "throw" | "yield"
-        | "await" => TokenType::ControlFlow,
+        "if" | "else" | "elif" | "match" | "return" | "for" | "in" | "while" | "loop" | "do"
+        | "break" | "continue" | "try" | "catch" | "except" | "finally" | "switch" | "case"
+        | "throw" | "raise" | "yield" | "await" | "with" | "pass" | "goto" | "co_await"
+        | "co_return" | "co_yield" => TokenType::ControlFlow,
 
-        "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "async" | "use"
-        | "mod" | "crate" | "const" | "static" | "type" | "where" | "as" | "ref" | "move"
-        | "unsafe" | "dyn" | "super" | "self" | "Self" | "function" | "var" | "import"
-        | "export" | "default" | "from" | "class" | "interface" | "extends" | "new" | "this"
-        | "typeof" | "instanceof" | "debugger" | "null" | "undefined" => TokenType::Keyword,
+        "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "union" | "impl" | "trait" | "async"
+        | "use" | "using" | "mod" | "crate" | "const" | "static" | "type" | "typedef"
+        | "typename" | "template" | "namespace" | "where" | "as" | "ref" | "move" | "unsafe"
+        | "dyn" | "super" | "self" | "Self" | "function" | "var" | "import" | "export"
+        | "default" | "from" | "class" | "interface" | "extends" | "new" | "delete" | "this"
+        | "typeof" | "instanceof" | "debugger" | "null" | "nullptr" | "undefined" | "None"
+        | "def" | "lambda" | "assert" | "del" | "global" | "nonlocal" | "and" | "or" | "not"
+        | "is" | "virtual" | "override" | "final" | "constexpr" | "consteval" | "constinit"
+        | "noexcept" | "explicit" | "friend" | "inline" | "extern" | "volatile" | "mutable"
+        | "public" | "private" | "protected" | "operator" | "sizeof" | "decltype" | "alignof"
+        | "static_cast" | "dynamic_cast" | "reinterpret_cast" | "const_cast" | "concept"
+        | "requires" | "storage_class_specifier" | "type_qualifier" => TokenType::Keyword,
 
         "+" | "-" | "*" | "/" | "%" | "=" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
         | "!" | "&" | "|" | "^" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|="
-        | "^=" | "=>" | "->" | "?" | ".." | "..=" => TokenType::Operator,
+        | "^=" | "=>" | "->" | "?" | ".." | "..=" | "**" | "//" | ":=" | "~" => TokenType::Operator,
 
         "(" | ")" | "[" | "]" | "{" | "}" | ";" | ":" | "::" | "," | "." => TokenType::Punctuation,
 
@@ -276,6 +396,8 @@ fn classify_tree_sitter_kind(kind: &str, parent_kind: &str, text: &str) -> Token
         "property_identifier" | "field_identifier" | "shorthand_property_identifier" => {
             TokenType::Property
         }
+
+        "identifier" if parent_kind == "attribute" => TokenType::Property,
 
         _ => TokenType::Identifier,
     }
@@ -355,6 +477,7 @@ fn collect_ast_fold_ranges(node: Node, out: &mut Vec<FoldRange>) {
                 | "statement_block"
                 | "field_declaration_list"
                 | "enum_variant_list"
+                | "enumerator_list"
                 | "object"
                 | "array"
                 | "function_item"
@@ -368,14 +491,41 @@ fn collect_ast_fold_ranges(node: Node, out: &mut Vec<FoldRange>) {
                 | "class_body"
                 | "switch_body"
                 | "block_comment"
+                // C / C++
+                | "compound_statement"
+                | "namespace_definition"
+                | "class_specifier"
+                | "struct_specifier"
+                | "function_definition"
+                | "preproc_if"
+                | "preproc_ifdef"
+                | "initializer_list"
+                // Python
+                | "class_definition"
+                | "if_statement"
+                | "for_statement"
+                | "while_statement"
+                | "try_statement"
+                | "with_statement"
+                | "match_statement"
+                | "dictionary"
+                | "list"
+                | "tuple"
+                | "parenthesized_expression"
         );
 
         if is_foldable {
-            out.push(FoldRange {
-                start_line: start_row,
-                end_line: end_row,
-                collapsed: false,
-            });
+            if let Some(existing) = out.iter_mut().find(|r| r.start_line == start_row) {
+                if end_row > existing.end_line {
+                    existing.end_line = end_row;
+                }
+            } else {
+                out.push(FoldRange {
+                    start_line: start_row,
+                    end_line: end_row,
+                    collapsed: false,
+                });
+            }
         }
     }
 
@@ -789,20 +939,25 @@ impl SyntaxHighlighter {
             return Vec::new();
         }
 
-        if let Some(ref tree) = self.tree {
-            let mut tokens = Vec::new();
-            collect_leaf_tokens(tree.root_node(), line_idx, &mut tokens, line);
-            if !tokens.is_empty() {
-                tokens.sort_by_key(|t| t.start_col);
-                return tokens;
-            }
-        }
-
         let entry_state = self
             .line_entry_states
             .get(line_idx)
             .cloned()
             .unwrap_or(LineLexState::Normal);
+
+        if let Some(ref tree) = self.tree {
+            let unclosed_comment_override = matches!(entry_state, LineLexState::BlockComment { .. })
+                && tree.root_node().has_error();
+            if !unclosed_comment_override {
+                let mut tokens = Vec::new();
+                collect_leaf_tokens(tree.root_node(), line_idx, &mut tokens, line);
+                if !tokens.is_empty() {
+                    tokens.sort_by_key(|t| t.start_col);
+                    return tokens;
+                }
+            }
+        }
+
         Self::scan_line_with_state(line, self.language, &entry_state).0
     }
 

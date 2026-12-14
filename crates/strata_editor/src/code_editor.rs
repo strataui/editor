@@ -7,8 +7,8 @@ use crate::diagnostics::{DiagnosticCollection, DiagnosticCounts, EditorDiagnosti
 use crate::history::HistoryStack;
 use crate::ime::ImeComposition;
 use crate::language::{
-    FoldRange, LanguageConfig, LanguageId, PlainTextSyntaxProvider, StickyScope, SyntaxProvider,
-    SyntaxToken, TextEditDelta, TokenType,
+    CodeAction, FoldRange, LanguageConfig, LanguageId, PlainTextSyntaxProvider, StickyScope,
+    SyntaxProvider, SyntaxToken, TextEdit, TextEditDelta, TokenType,
 };
 use crate::minimap::{minimap_y_to_scroll_top, MinimapConfig};
 use crate::search::{FindReplaceState, SearchMatch};
@@ -18,6 +18,29 @@ use crate::theme::EditorTheme;
 use strata_dom::{Event, NodeBlueprint, Tag};
 
 const MAX_PENDING_DELTAS: usize = 2048;
+
+/// Pending asynchronous intelligence request queued by editor keybindings or trigger characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorIntelligenceRequest {
+    Completion {
+        pos: Position,
+        trigger: Option<String>,
+    },
+    Hover {
+        pos: Position,
+    },
+    Definition {
+        pos: Position,
+    },
+    SignatureHelp {
+        pos: Position,
+    },
+    CodeActions {
+        start: Position,
+        end: Position,
+    },
+    FormatDocument,
+}
 
 /// Modifier key used to place additional multi-cursors with mouse clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +93,7 @@ pub struct CodeEditor {
     language_config: LanguageConfig,
     decorations: DecorationStore,
     pending_edit_deltas: Vec<TextEditDelta>,
+    pending_intelligence_requests: Vec<EditorIntelligenceRequest>,
     folded_lines: Vec<usize>,
     cached_folds: Vec<FoldRange>,
     folds_valid: bool,
@@ -108,6 +132,7 @@ impl Clone for CodeEditor {
             language_config: self.language_config.clone(),
             decorations: self.decorations.clone(),
             pending_edit_deltas: self.pending_edit_deltas.clone(),
+            pending_intelligence_requests: self.pending_intelligence_requests.clone(),
             folded_lines: self.folded_lines.clone(),
             cached_folds: self.cached_folds.clone(),
             folds_valid: self.folds_valid,
@@ -179,6 +204,7 @@ impl CodeEditor {
             language_config: config,
             decorations: DecorationStore::new(),
             pending_edit_deltas: Vec::new(),
+            pending_intelligence_requests: Vec::new(),
             folded_lines: Vec::new(),
             cached_folds: Vec::new(),
             folds_valid: false,
@@ -325,14 +351,61 @@ impl CodeEditor {
         std::mem::take(&mut self.pending_edit_deltas)
     }
 
-    /// Accepts the currently highlighted item in the IntelliSense completion popup, replacing
-    /// any identifier prefix immediately before the primary cursor. Returns the accepted label.
+    /// Drains pending intelligence requests queued by keybindings (`Ctrl+Space`, `F12`, `Ctrl+.`,
+    /// `Ctrl+Shift+Space`, `Shift+Alt+F`) or trigger characters.
+    pub fn take_intelligence_requests(&mut self) -> Vec<EditorIntelligenceRequest> {
+        std::mem::take(&mut self.pending_intelligence_requests)
+    }
+
+    /// Queues an explicit [`EditorIntelligenceRequest`] for the host widget or LSP bridge.
+    pub fn push_intelligence_request(&mut self, req: EditorIntelligenceRequest) {
+        self.pending_intelligence_requests.push(req);
+    }
+
+    /// Applies a batch of LSP [`TextEdit`]s atomically as a single undoable transaction,
+    /// returning `true` if any edit was applied.
+    pub fn apply_text_edits(&mut self, edits: &[TextEdit]) -> bool {
+        if self.read_only || edits.is_empty() {
+            return false;
+        }
+        let max_line = self.buffer.line_count().saturating_sub(1);
+        let mapped: Vec<(Position, Position, String)> = edits
+            .iter()
+            .map(|e| {
+                let s_line = e.start.line.min(max_line);
+                let e_line = e.end.line.min(max_line);
+                let s_col = e.start.col.min(self.buffer.line_len(s_line));
+                let e_col = e.end.col.min(self.buffer.line_len(e_line));
+                (
+                    Position::new(s_line, s_col),
+                    Position::new(e_line, e_col),
+                    e.new_text.clone(),
+                )
+            })
+            .collect();
+        self.replace_ranges_atomic(mapped);
+        self.ensure_cursor_visible();
+        true
+    }
+
+    /// Accepts the currently highlighted item in the IntelliSense completion popup, honoring
+    /// LSP `textEdit` + `additionalTextEdits` when present or replacing the identifier prefix
+    /// immediately before the primary cursor. Returns the accepted label.
     pub fn accept_completion(&mut self) -> Option<String> {
         if self.read_only || !self.decorations.completion.visible {
             return None;
         }
         let item = self.decorations.completion.active_item()?.clone();
+        let active_edits = self.decorations.completion.active_edits().cloned();
         self.decorations.completion.close();
+
+        if let Some((Some(primary_edit), additional)) = active_edits {
+            let mut all_edits = Vec::with_capacity(1 + additional.len());
+            all_edits.push(primary_edit);
+            all_edits.extend(additional);
+            self.apply_text_edits(&all_edits);
+            return Some(item.label);
+        }
 
         let focus = self.cursors.primary().focus;
         let line_str = self.buffer.line(focus.line).unwrap_or("");
@@ -347,9 +420,36 @@ impl CodeEditor {
         } else {
             item.insert_text.clone()
         };
+        if let Some((None, additional)) = active_edits {
+            if !additional.is_empty() {
+                let mut all_edits = Vec::with_capacity(1 + additional.len());
+                all_edits.push(TextEdit {
+                    start: replace_start,
+                    end: focus,
+                    new_text: insert_text,
+                });
+                all_edits.extend(additional);
+                self.apply_text_edits(&all_edits);
+                return Some(item.label);
+            }
+        }
         self.replace_range(replace_start, focus, &insert_text);
         self.ensure_cursor_visible();
         Some(item.label)
+    }
+
+    /// Accepts the currently highlighted [`CodeAction`] in the `Ctrl+.` popup, applying its
+    /// [`TextEdit`]s atomically and returning the accepted action.
+    pub fn accept_code_action(&mut self) -> Option<CodeAction> {
+        if !self.decorations.code_actions.visible {
+            return None;
+        }
+        let action = self.decorations.code_actions.active_action()?.clone();
+        self.decorations.code_actions.close();
+        if !action.edits.is_empty() && !self.read_only {
+            self.apply_text_edits(&action.edits);
+        }
+        Some(action)
     }
 
     /// Accesses the active built-in [`SyntaxHighlighter`] if this editor was constructed with one.
@@ -473,6 +573,19 @@ impl CodeEditor {
     /// Accesses the diagnostics collection (live syntax + external LSP diagnostics).
     pub fn diagnostics(&self) -> &DiagnosticCollection {
         &self.diagnostics
+    }
+
+    /// Mutably accesses the diagnostics collection (live syntax + external LSP diagnostics).
+    pub fn diagnostics_mut(&mut self) -> &mut DiagnosticCollection {
+        &mut self.diagnostics
+    }
+
+    /// Moves the primary cursor to `pos` (clamped to valid buffer bounds) and collapses selection.
+    pub fn set_cursor(&mut self, pos: Position) {
+        let max_line = self.buffer.line_count().saturating_sub(1);
+        let line = pos.line.min(max_line);
+        let col = pos.col.min(self.buffer.line_len(line));
+        self.cursors.set_single(Position::new(line, col));
     }
 
     /// Replaces external/LSP diagnostics while preserving live syntax diagnostics.
@@ -3658,6 +3771,24 @@ impl CodeEditor {
                     self.ensure_cursor_visible();
                     return true;
                 }
+                " " | "Space" if !e.shift_key && !e.alt_key => {
+                    let pos = self.cursors.primary().focus;
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::Completion { pos, trigger: None });
+                    return true;
+                }
+                " " | "Space" if e.shift_key && !e.alt_key => {
+                    let pos = self.cursors.primary().focus;
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::SignatureHelp { pos });
+                    return true;
+                }
+                "." if !e.shift_key && !e.alt_key => {
+                    let (start, end) = self.cursors.primary().ordered_range();
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::CodeActions { start, end });
+                    return true;
+                }
                 _ => return false,
             }
         }
@@ -3667,6 +3798,11 @@ impl CodeEditor {
             match key {
                 "a" | "A" if e.shift_key => {
                     self.toggle_block_comment();
+                    return true;
+                }
+                "f" | "F" if e.shift_key => {
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::FormatDocument);
                     return true;
                 }
                 "i" | "I" if e.shift_key => {
@@ -3701,6 +3837,28 @@ impl CodeEditor {
             }
         }
 
+        if !cmd && self.decorations.code_actions.visible {
+            match key {
+                "ArrowDown" => {
+                    self.decorations.code_actions.select_next();
+                    return true;
+                }
+                "ArrowUp" => {
+                    self.decorations.code_actions.select_prev();
+                    return true;
+                }
+                "Enter" => {
+                    self.accept_code_action();
+                    return true;
+                }
+                "Escape" => {
+                    self.decorations.code_actions.close();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         if !cmd && self.decorations.completion.visible {
             match key {
                 "ArrowDown" => {
@@ -3724,7 +3882,17 @@ impl CodeEditor {
         }
 
         match key {
+            "F12" => {
+                let pos = self.cursors.primary().focus;
+                self.pending_intelligence_requests
+                    .push(EditorIntelligenceRequest::Definition { pos });
+                true
+            }
             "Escape" => {
+                if self.decorations.signature_help.visible {
+                    self.decorations.signature_help.hide();
+                    return true;
+                }
                 if self.decorations.hover.visible {
                     self.decorations.hover.hide();
                     return true;
@@ -3815,6 +3983,37 @@ impl CodeEditor {
                         if !self.read_only {
                             self.insert_char(ch);
                             self.ensure_cursor_visible();
+                            let pos = self.cursors.primary().focus;
+                            let line_prefix: String = self
+                                .buffer
+                                .line(pos.line)
+                                .map(|l| l.chars().take(pos.col).collect())
+                                .unwrap_or_default();
+                            if matches!(ch, '(' | ',') {
+                                self.pending_intelligence_requests
+                                    .push(EditorIntelligenceRequest::SignatureHelp { pos });
+                            } else if line_prefix.ends_with("->") {
+                                self.pending_intelligence_requests.push(
+                                    EditorIntelligenceRequest::Completion {
+                                        pos,
+                                        trigger: Some("->".to_string()),
+                                    },
+                                );
+                            } else if line_prefix.ends_with("::") {
+                                self.pending_intelligence_requests.push(
+                                    EditorIntelligenceRequest::Completion {
+                                        pos,
+                                        trigger: Some("::".to_string()),
+                                    },
+                                );
+                            } else if matches!(ch, '.' | '<' | '/') {
+                                self.pending_intelligence_requests.push(
+                                    EditorIntelligenceRequest::Completion {
+                                        pos,
+                                        trigger: Some(ch.to_string()),
+                                    },
+                                );
+                            }
                         }
                         return true;
                     }

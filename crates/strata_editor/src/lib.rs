@@ -21,6 +21,8 @@ pub mod editor;
 pub mod history;
 pub mod ime;
 pub mod language;
+#[cfg(feature = "builtin-lsp")]
+pub mod lsp;
 pub mod markdown;
 pub mod minimap;
 pub mod model;
@@ -31,24 +33,46 @@ pub mod syntax;
 pub mod theme;
 pub mod widget;
 
-pub use buffer::{LineBuffer, TextRope};
+pub use buffer::{
+    byte_col_to_char_col, byte_col_to_utf16, char_col_to_byte_col, char_col_to_utf16,
+    utf16_to_byte_col, utf16_to_char_col, LineBuffer, TextRope,
+};
 pub use clipboard::{ClipboardBridge, ClipboardPayload};
-pub use code_editor::{CodeEditor, MultiCursorModifier, PointerDragMode, RenderWhitespace};
+pub use code_editor::{
+    CodeEditor, EditorIntelligenceRequest, MultiCursorModifier, PointerDragMode, RenderWhitespace,
+};
 pub use cursor::{MultiCursor, Position, Selection};
 pub use decorations::{
-    CompletionPopupState, DecorationStore, GutterMarker, GutterMarkerKind, HoverPopupState,
+    CodeActionPopupState, CompletionPopupState, DecorationStore, GutterMarker, GutterMarkerKind,
+    HoverPopupState, SignatureHelpPopupState,
 };
 pub use diagnostics::{DiagnosticCollection, DiagnosticCounts, DiagnosticSeverity, EditorDiagnostic};
 pub use editor::{use_editor, EditorState};
 pub use history::{EditOperation, EditorTransaction, HistoryStack};
 pub use ime::{ImeComposition, ImeState};
 pub use language::{
-    default_enclosing_scopes, default_matching_bracket, CodeAction, ColorProvider, CompletionItem,
-    CompletionItemKind, CompletionProvider, DetectedColor, DocumentSymbol, DocumentSymbolProvider,
-    FoldRange, FormattingProvider, HexColorProvider, HoverInfo, HoverProvider, InlayHint,
-    LanguageConfig, LanguageId, LanguageRegistry, PlainTextSyntaxProvider, SourceLocation,
-    StickyScope, SymbolKind, SyntaxDiagnostic, SyntaxProvider, SyntaxProviderFactory, SyntaxToken,
-    TextEdit, TextEditDelta, TextPoint, TokenType,
+    default_enclosing_scopes, default_matching_bracket, CodeAction, CodeActionProvider,
+    ColorProvider, CompletionItem, CompletionItemKind, CompletionProvider, DefinitionProvider,
+    DetectedColor, DocumentSymbol, DocumentSymbolProvider, FoldRange, FormattingProvider,
+    HexColorProvider, HoverInfo, HoverProvider, InlayHint, InlayHintProvider, LanguageConfig,
+    LanguageId, LanguageRegistry, ParameterInformation, PlainTextSyntaxProvider, RequestContext,
+    SignatureHelp, SignatureHelpProvider, SignatureInformation, SourceLocation, StickyScope,
+    SymbolKind, SyntaxDiagnostic, SyntaxProvider, SyntaxProviderFactory, SyntaxToken, TextEdit,
+    TextEditDelta, TextPoint, TokenType,
+};
+#[cfg(feature = "builtin-lsp-cpp")]
+pub use lsp::{register_clangd_extension, ClangdConfig, CLANGD_TRIGGER_SEQUENCES};
+#[cfg(feature = "builtin-lsp-rust")]
+pub use lsp::{
+    register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
+    RUST_ANALYZER_TRIGGER_SEQUENCES,
+};
+#[cfg(feature = "builtin-lsp")]
+pub use lsp::{
+    file_uri_to_path, path_to_file_uri, strip_lsp_snippet, LspClient, LspClientConfig,
+    LspClientState, LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter,
+    LspRequestKind, LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary,
+    TextDocumentSyncKind,
 };
 pub use markdown::{from_markdown, to_markdown};
 pub use minimap::{
@@ -59,7 +83,7 @@ pub use model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
 pub use search::{FindReplaceState, SearchMatch};
 pub use soft_wrap::{logical_to_visual, visual_to_logical, wrap_logical_line, VisualLine};
 #[cfg(feature = "builtin-syntax")]
-pub use syntax::{Language, LineLexState, SyntaxHighlighter};
+pub use syntax::{register_builtin_syntax_languages, Language, LineLexState, SyntaxHighlighter};
 pub use theme::EditorTheme;
 #[cfg(feature = "builtin-syntax")]
 pub use widget::use_code_editor;
@@ -69,14 +93,19 @@ pub use widget::{
 };
 
 pub mod prelude {
-    pub use crate::buffer::{LineBuffer, TextRope};
+    pub use crate::buffer::{
+        byte_col_to_char_col, byte_col_to_utf16, char_col_to_byte_col, char_col_to_utf16,
+        utf16_to_byte_col, utf16_to_char_col, LineBuffer, TextRope,
+    };
     pub use crate::clipboard::{ClipboardBridge, ClipboardPayload};
     pub use crate::code_editor::{
-        CodeEditor, MultiCursorModifier, PointerDragMode, RenderWhitespace,
+        CodeEditor, EditorIntelligenceRequest, MultiCursorModifier, PointerDragMode,
+        RenderWhitespace,
     };
     pub use crate::cursor::{MultiCursor, Position, Selection};
     pub use crate::decorations::{
-        CompletionPopupState, DecorationStore, GutterMarker, GutterMarkerKind, HoverPopupState,
+        CodeActionPopupState, CompletionPopupState, DecorationStore, GutterMarker,
+        GutterMarkerKind, HoverPopupState, SignatureHelpPopupState,
     };
     pub use crate::diagnostics::{
         DiagnosticCollection, DiagnosticCounts, DiagnosticSeverity, EditorDiagnostic,
@@ -85,12 +114,28 @@ pub mod prelude {
     pub use crate::history::{EditOperation, EditorTransaction, HistoryStack};
     pub use crate::ime::{ImeComposition, ImeState};
     pub use crate::language::{
-        CodeAction, ColorProvider, CompletionItem, CompletionItemKind, CompletionProvider,
-        DetectedColor, DocumentSymbol, DocumentSymbolProvider, FoldRange, FormattingProvider,
-        HexColorProvider, HoverInfo, HoverProvider, InlayHint, LanguageConfig, LanguageId,
-        LanguageRegistry, PlainTextSyntaxProvider, SourceLocation, StickyScope, SymbolKind,
+        CodeAction, CodeActionProvider, ColorProvider, CompletionItem, CompletionItemKind,
+        CompletionProvider, DefinitionProvider, DetectedColor, DocumentSymbol,
+        DocumentSymbolProvider, FoldRange, FormattingProvider, HexColorProvider, HoverInfo,
+        HoverProvider, InlayHint, InlayHintProvider, LanguageConfig, LanguageId, LanguageRegistry,
+        ParameterInformation, PlainTextSyntaxProvider, RequestContext, SignatureHelp,
+        SignatureHelpProvider, SignatureInformation, SourceLocation, StickyScope, SymbolKind,
         SyntaxDiagnostic, SyntaxProvider, SyntaxProviderFactory, SyntaxToken, TextEdit,
         TextEditDelta, TextPoint, TokenType,
+    };
+    #[cfg(feature = "builtin-lsp-cpp")]
+    pub use crate::lsp::{register_clangd_extension, ClangdConfig, CLANGD_TRIGGER_SEQUENCES};
+    #[cfg(feature = "builtin-lsp-rust")]
+    pub use crate::lsp::{
+        register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
+        RUST_ANALYZER_TRIGGER_SEQUENCES,
+    };
+    #[cfg(feature = "builtin-lsp")]
+    pub use crate::lsp::{
+        file_uri_to_path, path_to_file_uri, strip_lsp_snippet, LspClient, LspClientConfig,
+        LspClientState, LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter,
+        LspRequestKind, LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary,
+        TextDocumentSyncKind,
     };
     pub use crate::markdown::{from_markdown, to_markdown};
     pub use crate::minimap::{
@@ -103,7 +148,9 @@ pub mod prelude {
         logical_to_visual, visual_to_logical, wrap_logical_line, VisualLine,
     };
     #[cfg(feature = "builtin-syntax")]
-    pub use crate::syntax::{Language, LineLexState, SyntaxHighlighter};
+    pub use crate::syntax::{
+        register_builtin_syntax_languages, Language, LineLexState, SyntaxHighlighter,
+    };
     pub use crate::theme::EditorTheme;
     #[cfg(feature = "builtin-syntax")]
     pub use crate::widget::use_code_editor;

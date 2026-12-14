@@ -645,25 +645,170 @@ pub struct InlayHint {
     pub is_type: bool,
 }
 
+/// Document & workspace context passed into intelligence providers for multi-file, header,
+/// and crate resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestContext {
+    /// Document URI (e.g. `"file:///workspace/src/main.cpp"`).
+    pub uri: Option<String>,
+    /// Workspace root directory path or URI (e.g. `"/workspace"` or `"file:///workspace"`).
+    pub workspace_root: Option<String>,
+    /// Monotonic document revision counter synchronized with `textDocument/didChange`.
+    pub version: u64,
+    /// Optional language identifier override.
+    pub language_id: Option<LanguageId>,
+    /// Optional trigger character or sequence that initiated this request (e.g. `"."`, `"->"`, `"::"`).
+    pub trigger_character: Option<String>,
+}
+
+impl RequestContext {
+    pub fn new(uri: impl Into<String>, workspace_root: impl Into<String>) -> Self {
+        Self {
+            uri: Some(uri.into()),
+            workspace_root: Some(workspace_root.into()),
+            version: 0,
+            language_id: None,
+            trigger_character: None,
+        }
+    }
+
+    pub fn with_version(mut self, version: u64) -> Self {
+        self.version = version;
+        self
+    }
+
+    pub fn with_language_id(mut self, id: LanguageId) -> Self {
+        self.language_id = Some(id);
+        self
+    }
+
+    pub fn with_trigger(mut self, trigger: impl Into<String>) -> Self {
+        self.trigger_character = Some(trigger.into());
+        self
+    }
+}
+
+/// Single parameter description inside a [`SignatureInformation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterInformation {
+    pub label: String,
+    pub documentation: Option<String>,
+}
+
+/// Single callable overload signature shown in the Signature Help popup (`Ctrl+Shift+Space`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureInformation {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<ParameterInformation>,
+    pub active_parameter: Option<usize>,
+}
+
+/// Active function/method signature help returned by a [`SignatureHelpProvider`] or LSP server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInformation>,
+    pub active_signature: usize,
+    pub active_parameter: Option<usize>,
+}
+
 /// Pluggable IntelliSense completion provider (in-process language plugin, WASM, or LSP bridge).
 pub trait CompletionProvider: Send + Sync {
     fn language_id(&self) -> LanguageId;
     fn trigger_characters(&self) -> &[char] {
         &['.', ':', '/']
     }
+    /// Multi-character or single-character trigger sequences (e.g. `[".", "->", "::", "<", "/"]`).
+    fn trigger_sequences(&self) -> &'static [&'static str] {
+        &[".", "::", "/"]
+    }
     fn provide_completions(&self, text: &str, pos: Position) -> Vec<CompletionItem>;
+    /// Context-aware completion query carrying document URI and workspace root.
+    /// Defaults to [`Self::provide_completions`] for backwards compatibility.
+    fn provide_completions_with_context(
+        &self,
+        text: &str,
+        pos: Position,
+        _ctx: &RequestContext,
+    ) -> Vec<CompletionItem> {
+        self.provide_completions(text, pos)
+    }
 }
 
 /// Pluggable hover documentation provider.
 pub trait HoverProvider: Send + Sync {
     fn language_id(&self) -> LanguageId;
     fn provide_hover(&self, text: &str, pos: Position) -> Option<HoverInfo>;
+    /// Context-aware hover query carrying document URI and workspace root.
+    fn provide_hover_with_context(
+        &self,
+        text: &str,
+        pos: Position,
+        _ctx: &RequestContext,
+    ) -> Option<HoverInfo> {
+        self.provide_hover(text, pos)
+    }
+}
+
+/// Pluggable Go-to-Definition provider (`F12` / `Ctrl+Click` -> [`SourceLocation`]).
+pub trait DefinitionProvider: Send + Sync {
+    fn language_id(&self) -> LanguageId;
+    fn provide_definition(
+        &self,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
+    ) -> Vec<SourceLocation>;
+}
+
+/// Pluggable Signature Help provider (`Ctrl+Shift+Space` / `(` / `,`).
+pub trait SignatureHelpProvider: Send + Sync {
+    fn language_id(&self) -> LanguageId;
+    fn trigger_characters(&self) -> &[char] {
+        &['(', ',']
+    }
+    fn provide_signature_help(
+        &self,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
+    ) -> Option<SignatureHelp>;
+}
+
+/// Pluggable Code Action / Quick Fix provider (`Ctrl+.` -> [`CodeAction`]).
+pub trait CodeActionProvider: Send + Sync {
+    fn language_id(&self) -> LanguageId;
+    fn provide_code_actions(
+        &self,
+        text: &str,
+        range: (Position, Position),
+        ctx: &RequestContext,
+    ) -> Vec<CodeAction>;
+}
+
+/// Pluggable Inlay Hint provider (inline type & parameter annotations).
+pub trait InlayHintProvider: Send + Sync {
+    fn language_id(&self) -> LanguageId;
+    fn provide_inlay_hints(
+        &self,
+        text: &str,
+        range: (Position, Position),
+        ctx: &RequestContext,
+    ) -> Vec<InlayHint>;
 }
 
 /// Pluggable document symbol provider (Outline + Breadcrumbs).
 pub trait DocumentSymbolProvider: Send + Sync {
     fn language_id(&self) -> LanguageId;
     fn provide_symbols(&self, text: &str) -> Vec<DocumentSymbol>;
+    /// Context-aware document symbol query carrying document URI and workspace root.
+    fn provide_symbols_with_context(
+        &self,
+        text: &str,
+        _ctx: &RequestContext,
+    ) -> Vec<DocumentSymbol> {
+        self.provide_symbols(text)
+    }
 }
 
 /// Pluggable inline color literal detector (renders inline 10x10 color swatches in viewport).
@@ -675,6 +820,15 @@ pub trait ColorProvider: Send + Sync {
 pub trait FormattingProvider: Send + Sync {
     fn language_id(&self) -> LanguageId;
     fn format_document(&self, text: &str, tab_size: usize) -> Option<String>;
+    /// Context-aware formatting query carrying document URI and workspace root.
+    fn format_document_with_context(
+        &self,
+        text: &str,
+        tab_size: usize,
+        _ctx: &RequestContext,
+    ) -> Option<String> {
+        self.format_document(text, tab_size)
+    }
 }
 
 /// Default CSS/Hex inline color detector (`#rgb`, `#rrggbb`, `#rrggbbaa`) usable by any language plugin.
@@ -739,6 +893,10 @@ struct LanguageRegistryInner {
     hover_providers: HashMap<LanguageId, Vec<Arc<dyn HoverProvider>>>,
     symbol_providers: HashMap<LanguageId, Vec<Arc<dyn DocumentSymbolProvider>>>,
     formatting_providers: HashMap<LanguageId, Arc<dyn FormattingProvider>>,
+    definition_providers: HashMap<LanguageId, Vec<Arc<dyn DefinitionProvider>>>,
+    signature_help_providers: HashMap<LanguageId, Vec<Arc<dyn SignatureHelpProvider>>>,
+    code_action_providers: HashMap<LanguageId, Vec<Arc<dyn CodeActionProvider>>>,
+    inlay_hint_providers: HashMap<LanguageId, Vec<Arc<dyn InlayHintProvider>>>,
     color_providers: Vec<Arc<dyn ColorProvider>>,
 }
 
@@ -787,6 +945,10 @@ impl LanguageRegistry {
         inner.hover_providers.remove(id);
         inner.symbol_providers.remove(id);
         inner.formatting_providers.remove(id);
+        inner.definition_providers.remove(id);
+        inner.signature_help_providers.remove(id);
+        inner.code_action_providers.remove(id);
+        inner.inlay_hint_providers.remove(id);
         inner.extension_map.retain(|_, v| v != id);
         inner.filename_map.retain(|_, v| v != id);
     }
@@ -827,6 +989,46 @@ impl LanguageRegistry {
         inner
             .formatting_providers
             .insert(provider.language_id(), provider);
+    }
+
+    /// Registers a Go-to-Definition provider (`F12` / `Ctrl+Click`) for a language.
+    pub fn register_definition_provider(&self, provider: Arc<dyn DefinitionProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .definition_providers
+            .entry(provider.language_id())
+            .or_default()
+            .push(provider);
+    }
+
+    /// Registers a Signature Help provider (`Ctrl+Shift+Space`) for a language.
+    pub fn register_signature_help_provider(&self, provider: Arc<dyn SignatureHelpProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .signature_help_providers
+            .entry(provider.language_id())
+            .or_default()
+            .push(provider);
+    }
+
+    /// Registers a Code Action / Quick Fix provider (`Ctrl+.`) for a language.
+    pub fn register_code_action_provider(&self, provider: Arc<dyn CodeActionProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .code_action_providers
+            .entry(provider.language_id())
+            .or_default()
+            .push(provider);
+    }
+
+    /// Registers an Inlay Hint provider for a language.
+    pub fn register_inlay_hint_provider(&self, provider: Arc<dyn InlayHintProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .inlay_hint_providers
+            .entry(provider.language_id())
+            .or_default()
+            .push(provider);
     }
 
     /// Registers an inline color detector (e.g., [`HexColorProvider`]).
@@ -879,12 +1081,44 @@ impl LanguageRegistry {
         }
     }
 
+    /// Returns the union of completion trigger sequences registered for `id`.
+    pub fn completion_trigger_sequences(&self, id: &LanguageId) -> Vec<&'static str> {
+        let providers = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .completion_providers
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for p in providers {
+            for &seq in p.trigger_sequences() {
+                if !out.contains(&seq) {
+                    out.push(seq);
+                }
+            }
+        }
+        out
+    }
+
     /// Queries all completion providers registered for `id`.
     pub fn provide_completions(
         &self,
         id: &LanguageId,
         text: &str,
         pos: Position,
+    ) -> Vec<CompletionItem> {
+        self.provide_completions_with_context(id, text, pos, &RequestContext::default())
+    }
+
+    /// Context-aware completion query passing document URI & workspace root to providers.
+    pub fn provide_completions_with_context(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
     ) -> Vec<CompletionItem> {
         let providers = {
             let inner = self.inner.read().unwrap();
@@ -896,7 +1130,7 @@ impl LanguageRegistry {
         };
         let mut out = Vec::new();
         for p in providers {
-            out.extend(p.provide_completions(text, pos));
+            out.extend(p.provide_completions_with_context(text, pos, ctx));
         }
         out.sort_by(|a, b| {
             a.sort_priority
@@ -908,38 +1142,163 @@ impl LanguageRegistry {
 
     /// Queries hover providers registered for `id`, returning the first match.
     pub fn provide_hover(&self, id: &LanguageId, text: &str, pos: Position) -> Option<HoverInfo> {
+        self.provide_hover_with_context(id, text, pos, &RequestContext::default())
+    }
+
+    /// Context-aware hover query passing document URI & workspace root to providers.
+    pub fn provide_hover_with_context(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
+    ) -> Option<HoverInfo> {
         let providers = {
             let inner = self.inner.read().unwrap();
             inner.hover_providers.get(id).cloned().unwrap_or_default()
         };
         for p in providers {
-            if let Some(info) = p.provide_hover(text, pos) {
+            if let Some(info) = p.provide_hover_with_context(text, pos, ctx) {
                 return Some(info);
             }
         }
         None
     }
 
+    /// Queries Go-to-Definition providers registered for `id`.
+    pub fn provide_definition(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
+    ) -> Vec<SourceLocation> {
+        let providers = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .definition_providers
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for p in providers {
+            out.extend(p.provide_definition(text, pos, ctx));
+        }
+        out
+    }
+
+    /// Queries Signature Help providers registered for `id`, returning the first match.
+    pub fn provide_signature_help(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        pos: Position,
+        ctx: &RequestContext,
+    ) -> Option<SignatureHelp> {
+        let providers = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .signature_help_providers
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        for p in providers {
+            if let Some(help) = p.provide_signature_help(text, pos, ctx) {
+                return Some(help);
+            }
+        }
+        None
+    }
+
+    /// Queries Code Action providers registered for `id`.
+    pub fn provide_code_actions(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        range: (Position, Position),
+        ctx: &RequestContext,
+    ) -> Vec<CodeAction> {
+        let providers = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .code_action_providers
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for p in providers {
+            out.extend(p.provide_code_actions(text, range, ctx));
+        }
+        out
+    }
+
+    /// Queries Inlay Hint providers registered for `id`.
+    pub fn provide_inlay_hints(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        range: (Position, Position),
+        ctx: &RequestContext,
+    ) -> Vec<InlayHint> {
+        let providers = {
+            let inner = self.inner.read().unwrap();
+            inner
+                .inlay_hint_providers
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for p in providers {
+            out.extend(p.provide_inlay_hints(text, range, ctx));
+        }
+        out
+    }
+
     /// Queries document symbol providers registered for `id`.
     pub fn provide_symbols(&self, id: &LanguageId, text: &str) -> Vec<DocumentSymbol> {
+        self.provide_symbols_with_context(id, text, &RequestContext::default())
+    }
+
+    /// Context-aware document symbol query passing document URI & workspace root to providers.
+    pub fn provide_symbols_with_context(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        ctx: &RequestContext,
+    ) -> Vec<DocumentSymbol> {
         let providers = {
             let inner = self.inner.read().unwrap();
             inner.symbol_providers.get(id).cloned().unwrap_or_default()
         };
         let mut out = Vec::new();
         for p in providers {
-            out.extend(p.provide_symbols(text));
+            out.extend(p.provide_symbols_with_context(text, ctx));
         }
         out
     }
 
     /// Formats document text via the registered formatter for `id`.
     pub fn format_document(&self, id: &LanguageId, text: &str, tab_size: usize) -> Option<String> {
+        self.format_document_with_context(id, text, tab_size, &RequestContext::default())
+    }
+
+    /// Context-aware document formatting query passing document URI & workspace root.
+    pub fn format_document_with_context(
+        &self,
+        id: &LanguageId,
+        text: &str,
+        tab_size: usize,
+        ctx: &RequestContext,
+    ) -> Option<String> {
         let provider = {
             let inner = self.inner.read().unwrap();
             inner.formatting_providers.get(id).cloned()
         }?;
-        provider.format_document(text, tab_size)
+        provider.format_document_with_context(text, tab_size, ctx)
     }
 
     /// Detects inline color literals across all registered [`ColorProvider`]s.

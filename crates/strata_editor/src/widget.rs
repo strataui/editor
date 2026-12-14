@@ -18,16 +18,31 @@ use strata_dom::{
 use strata_macro::component;
 use strata_render::canvas2d::CanvasCommand;
 
-use crate::code_editor::{CodeEditor, RenderWhitespace};
-use crate::decorations::{DecorationStore, GutterMarkerKind};
+use crate::code_editor::{
+    CodeEditor, EditorIntelligenceRequest, MultiCursorModifier, RenderWhitespace,
+};
+use crate::cursor::Position;
+use crate::decorations::{
+    CodeActionPopupState, CompletionPopupState, DecorationStore, GutterMarkerKind, HoverPopupState,
+    SignatureHelpPopupState,
+};
 use crate::diagnostics::{DiagnosticCounts, DiagnosticSeverity, EditorDiagnostic};
 use crate::language::{
-    DetectedColor, InlayHint, LanguageConfig, LanguageId, SyntaxProvider, SyntaxToken, TokenType,
+    CodeAction, DetectedColor, InlayHint, LanguageConfig, LanguageId, LanguageRegistry,
+    RequestContext, SourceLocation, SyntaxProvider, SyntaxToken, TokenType,
 };
 use crate::minimap::{render_minimap_canvas_commands, MinimapConfig};
 #[cfg(feature = "builtin-syntax")]
 use crate::syntax::Language;
 use crate::theme::EditorTheme;
+
+#[cfg(feature = "builtin-lsp")]
+struct LspAttachment {
+    client: Arc<crate::lsp::LspClient>,
+    uri: String,
+    synced_version: i64,
+    last_inlay_revision: Option<u64>,
+}
 
 /// Visual and behavioral configuration for interactive `<CodeEditorWidget>` rendering.
 #[derive(Clone)]
@@ -55,12 +70,26 @@ pub struct CodeEditorOptions {
     pub on_completion_accept: Option<Rc<dyn Fn(String)>>,
     pub on_context_menu: Option<Rc<dyn Fn(f32, f32)>>,
     pub on_focus: Option<Rc<dyn Fn()>>,
+    /// Optional [`LanguageRegistry`] for in-process completion, hover, definition, signature help,
+    /// code action, inlay hint, and formatting providers.
+    pub language_registry: Option<LanguageRegistry>,
+    /// Optional document URI (e.g. `"file:///workspace/src/main.cpp"`) passed into `RequestContext` & LSP.
+    pub document_uri: Option<String>,
+    /// Optional workspace root directory path or URI passed into `RequestContext`.
+    pub workspace_root: Option<String>,
+    /// Optional non-blocking [`crate::lsp::LspClient`] attached to this editor widget.
+    #[cfg(feature = "builtin-lsp")]
+    pub lsp_client: Option<Arc<crate::lsp::LspClient>>,
+    /// Optional callback invoked when Go-to-Definition (`F12` / `Ctrl+Click`) resolves a [`SourceLocation`].
+    pub on_goto_definition: Option<Rc<dyn Fn(SourceLocation)>>,
+    /// Optional callback invoked when a [`CodeAction`] (`Ctrl+.`) is accepted.
+    pub on_code_action: Option<Rc<dyn Fn(CodeAction)>>,
 }
 
 impl std::fmt::Debug for CodeEditorOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodeEditorOptions")
-            .field("show_line_numbers", &self.show_line_numbers)
+        let mut ds = f.debug_struct("CodeEditorOptions");
+        ds.field("show_line_numbers", &self.show_line_numbers)
             .field("show_fold_gutter", &self.show_fold_gutter)
             .field("show_minimap", &self.show_minimap)
             .field("show_status_bar", &self.show_status_bar)
@@ -88,7 +117,20 @@ impl std::fmt::Debug for CodeEditorOptions {
                 &self.on_context_menu.as_ref().map(|_| "<callback>"),
             )
             .field("on_focus", &self.on_focus.as_ref().map(|_| "<callback>"))
-            .finish()
+            .field("language_registry", &self.language_registry.is_some())
+            .field("document_uri", &self.document_uri)
+            .field("workspace_root", &self.workspace_root)
+            .field(
+                "on_goto_definition",
+                &self.on_goto_definition.as_ref().map(|_| "<callback>"),
+            )
+            .field(
+                "on_code_action",
+                &self.on_code_action.as_ref().map(|_| "<callback>"),
+            );
+        #[cfg(feature = "builtin-lsp")]
+        ds.field("lsp_client", &self.lsp_client.is_some());
+        ds.finish()
     }
 }
 
@@ -114,6 +156,13 @@ impl Default for CodeEditorOptions {
             on_completion_accept: None,
             on_context_menu: None,
             on_focus: None,
+            language_registry: None,
+            document_uri: None,
+            workspace_root: None,
+            #[cfg(feature = "builtin-lsp")]
+            lsp_client: None,
+            on_goto_definition: None,
+            on_code_action: None,
         }
     }
 }
@@ -129,6 +178,8 @@ pub struct CodeEditorHandle {
     revision: Signal<u64>,
     minimap_dragging: Rc<std::cell::Cell<bool>>,
     measured_viewport_height: Rc<std::cell::Cell<Option<f32>>>,
+    #[cfg(feature = "builtin-lsp")]
+    lsp_attachment: Rc<RefCell<Option<LspAttachment>>>,
 }
 
 impl std::fmt::Debug for CodeEditorHandle {
@@ -151,6 +202,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "builtin-lsp")]
+            lsp_attachment: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -169,6 +222,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "builtin-lsp")]
+            lsp_attachment: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -180,6 +235,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            #[cfg(feature = "builtin-lsp")]
+            lsp_attachment: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -188,12 +245,15 @@ impl CodeEditorHandle {
         revision: Signal<u64>,
         minimap_dragging: Rc<std::cell::Cell<bool>>,
         measured_viewport_height: Rc<std::cell::Cell<Option<f32>>>,
+        #[cfg(feature = "builtin-lsp")] lsp_attachment: Rc<RefCell<Option<LspAttachment>>>,
     ) -> Self {
         Self {
             inner,
             revision,
             minimap_dragging,
             measured_viewport_height,
+            #[cfg(feature = "builtin-lsp")]
+            lsp_attachment,
         }
     }
 
@@ -317,10 +377,411 @@ impl CodeEditorHandle {
     pub fn render_view(&self, options: &CodeEditorOptions) -> View {
         View::new(self.render_interactive(options))
     }
+
+    /// Attaches a non-blocking [`crate::lsp::LspClient`] to this editor handle for `uri` and
+    /// immediately sends `textDocument/didOpen` with the current buffer contents.
+    #[cfg(feature = "builtin-lsp")]
+    pub fn attach_lsp(
+        &self,
+        client: Arc<crate::lsp::LspClient>,
+        uri: impl Into<String>,
+        language_id: impl Into<String>,
+    ) {
+        let uri = uri.into();
+        let language_id = language_id.into();
+        let (text, version) = {
+            let mut ed = self.inner.borrow_mut();
+            let _ = ed.take_edit_deltas();
+            (ed.text(), ed.edit_revision() as i64)
+        };
+        client.did_open(&uri, &language_id, version, &text);
+        *self.lsp_attachment.borrow_mut() = Some(LspAttachment {
+            client,
+            uri,
+            synced_version: version,
+            last_inlay_revision: None,
+        });
+    }
+
+    /// Notifies the attached LSP server that the document was saved (`textDocument/didSave`).
+    #[cfg(feature = "builtin-lsp")]
+    pub fn notify_lsp_saved(&self, include_text: bool) {
+        let att = self.lsp_attachment.borrow();
+        if let Some(a) = att.as_ref() {
+            let text = if include_text {
+                Some(self.inner.borrow().text())
+            } else {
+                None
+            };
+            a.client.did_save(&a.uri, text.as_deref());
+        }
+    }
+
+    /// Detaches the active LSP client and sends `textDocument/didClose`.
+    #[cfg(feature = "builtin-lsp")]
+    pub fn detach_lsp(&self) {
+        if let Some(a) = self.lsp_attachment.borrow_mut().take() {
+            a.client.did_close(&a.uri);
+        }
+    }
+
+    /// Non-blocking per-frame intelligence poll:
+    /// 1. Flushes pending [`crate::language::TextEditDelta`]s to `textDocument/didChange`.
+    /// 2. Dispatches queued [`EditorIntelligenceRequest`]s to the attached LSP client.
+    /// 3. Refreshes visible-range `inlayHints` when the document revision advances.
+    /// 4. Drains all queued [`crate::lsp::LspEvent`]s and updates diagnostics, completions,
+    ///    hover, signature help, code actions, inlay hints, and definition jumps.
+    ///
+    /// Returns `true` if any editor visual state changed. Never blocks the render thread.
+    #[cfg(feature = "builtin-lsp")]
+    pub fn poll_intelligence(
+        &self,
+        on_goto_definition: Option<&Rc<dyn Fn(SourceLocation)>>,
+    ) -> bool {
+        self.poll_intelligence_inner(on_goto_definition, true)
+    }
+
+    #[cfg(feature = "builtin-lsp")]
+    fn poll_intelligence_inner(
+        &self,
+        on_goto_definition: Option<&Rc<dyn Fn(SourceLocation)>>,
+        notify_on_change: bool,
+    ) -> bool {
+        let mut att_guard = self.lsp_attachment.borrow_mut();
+        let Some(att) = att_guard.as_mut() else {
+            return false;
+        };
+
+        // 1. Flush incremental TextEditDeltas -> textDocument/didChange
+        let (deltas, requests, edit_rev, full_text, diags_snapshot, visible_range, tab_size, insert_spaces) = {
+            let mut ed = self.inner.borrow_mut();
+            let deltas = ed.take_edit_deltas();
+            let requests = ed.take_intelligence_requests();
+            let edit_rev = ed.edit_revision();
+            let full_text = if deltas.is_empty() {
+                String::new()
+            } else {
+                ed.text()
+            };
+            let diags_snapshot = if requests
+                .iter()
+                .any(|r| matches!(r, EditorIntelligenceRequest::CodeActions { .. }))
+            {
+                ed.diagnostics().all_sorted()
+            } else {
+                Vec::new()
+            };
+            let last_line = ed.line_count().saturating_sub(1);
+            let last_col = ed.buffer().line_len(last_line);
+            (
+                deltas,
+                requests,
+                edit_rev,
+                full_text,
+                diags_snapshot,
+                (Position::new(0, 0), Position::new(last_line, last_col)),
+                ed.tab_size(),
+                ed.insert_spaces(),
+            )
+        };
+
+        if !deltas.is_empty() {
+            att.synced_version = att.synced_version.saturating_add(1).max(edit_rev as i64);
+            att.client
+                .did_change_deltas(&att.uri, att.synced_version, &deltas, &full_text);
+        }
+
+        // 2. Dispatch queued intelligence requests asynchronously
+        for req in requests {
+            match req {
+                EditorIntelligenceRequest::Completion { pos, trigger } => {
+                    att.client
+                        .request_completion(&att.uri, pos, trigger.as_deref());
+                }
+                EditorIntelligenceRequest::Hover { pos } => {
+                    att.client.request_hover(&att.uri, pos);
+                }
+                EditorIntelligenceRequest::Definition { pos } => {
+                    att.client.request_definition(&att.uri, pos);
+                }
+                EditorIntelligenceRequest::SignatureHelp { pos } => {
+                    att.client.request_signature_help(&att.uri, pos);
+                }
+                EditorIntelligenceRequest::CodeActions { start, end } => {
+                    att.client
+                        .request_code_actions(&att.uri, start, end, &diags_snapshot);
+                }
+                EditorIntelligenceRequest::FormatDocument => {
+                    att.client
+                        .request_formatting(&att.uri, tab_size, insert_spaces);
+                }
+            }
+        }
+
+        // 3. Refresh inlay hints when document revision changes and server supports them
+        if att.client.is_ready()
+            && att.client.capabilities().supports_inlay_hint
+            && att.last_inlay_revision != Some(edit_rev)
+        {
+            att.last_inlay_revision = Some(edit_rev);
+            att.client
+                .request_inlay_hints(&att.uri, visible_range.0, visible_range.1);
+        }
+
+        // 4. Drain inbound LspEvents non-blockingly
+        let events = att.client.try_drain_events();
+        let target_uri = att.uri.clone();
+        drop(att_guard);
+
+        if events.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+        let mut def_to_emit: Option<SourceLocation> = None;
+        {
+            let mut ed = self.inner.borrow_mut();
+            for ev in events {
+                match ev {
+                    crate::lsp::LspEvent::Diagnostics {
+                        uri, diagnostics, ..
+                    } if uri == target_uri => {
+                        ed.diagnostics_mut().set_external(diagnostics);
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::Completions {
+                        uri,
+                        position,
+                        items,
+                        ..
+                    } if uri == target_uri => {
+                        if items.is_empty() {
+                            ed.decorations_mut().completion.close();
+                        } else {
+                            let mut core_items = Vec::with_capacity(items.len());
+                            let mut edits = Vec::with_capacity(items.len());
+                            for c in items {
+                                core_items.push(c.item);
+                                edits.push((c.text_edit, c.additional_text_edits));
+                            }
+                            ed.decorations_mut().completion =
+                                CompletionPopupState::open_with_edits(
+                                    position.line,
+                                    position.col,
+                                    core_items,
+                                    edits,
+                                );
+                        }
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::Hover {
+                        uri,
+                        position,
+                        info,
+                        ..
+                    } if uri == target_uri => {
+                        if let Some(h) = info {
+                            ed.decorations_mut().hover =
+                                HoverPopupState::show(position.line, position.col, h);
+                        } else {
+                            ed.decorations_mut().hover.hide();
+                        }
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::Definition { uri, locations, .. }
+                        if uri == target_uri =>
+                    {
+                        if let Some(first) = locations.into_iter().next() {
+                            if first.uri == target_uri {
+                                ed.set_cursor(Position::new(first.line, first.col));
+                                ed.ensure_cursor_visible();
+                                changed = true;
+                            }
+                            def_to_emit = Some(first);
+                        }
+                    }
+                    crate::lsp::LspEvent::SignatureHelp {
+                        uri,
+                        position,
+                        help,
+                        ..
+                    } if uri == target_uri => {
+                        if let Some(h) = help {
+                            ed.decorations_mut().signature_help =
+                                SignatureHelpPopupState::show(position.line, position.col, h);
+                        } else {
+                            ed.decorations_mut().signature_help.hide();
+                        }
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::CodeActions { uri, actions, .. }
+                        if uri == target_uri =>
+                    {
+                        let pos = ed.cursors().primary().focus;
+                        if actions.is_empty() {
+                            ed.decorations_mut().code_actions.close();
+                        } else {
+                            ed.decorations_mut().code_actions =
+                                CodeActionPopupState::open(pos.line, pos.col, actions);
+                        }
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::InlayHints { uri, hints, .. } if uri == target_uri => {
+                        ed.decorations_mut().set_inlay_hints("lsp", hints);
+                        changed = true;
+                    }
+                    crate::lsp::LspEvent::Formatting { uri, edits, .. } if uri == target_uri => {
+                        if ed.apply_text_edits(&edits) {
+                            changed = true;
+                        }
+                    }
+                    crate::lsp::LspEvent::Ready { .. } => {
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let (Some(cb), Some(loc)) = (on_goto_definition, def_to_emit) {
+            cb(loc);
+        }
+        if changed && notify_on_change {
+            self.notify();
+        }
+        changed
+    }
+
+    /// Dispatches any queued [`EditorIntelligenceRequest`]s to an attached LSP client (non-blocking)
+    /// or, if no LSP client is attached, to an in-process [`LanguageRegistry`].
+    fn flush_intelligence_requests(
+        &self,
+        registry: Option<&LanguageRegistry>,
+        document_uri: Option<&str>,
+        workspace_root: Option<&str>,
+        on_goto_definition: Option<&Rc<dyn Fn(SourceLocation)>>,
+    ) {
+        #[cfg(feature = "builtin-lsp")]
+        if self.lsp_attachment.borrow().is_some() {
+            let _ = self.poll_intelligence(on_goto_definition);
+            return;
+        }
+
+        let Some(reg) = registry else {
+            let _ = self.inner.borrow_mut().take_intelligence_requests();
+            return;
+        };
+        let requests = self.inner.borrow_mut().take_intelligence_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let (lang_id, text, rev, tab_size) = {
+            let ed = self.inner.borrow();
+            (
+                ed.language_id().clone(),
+                ed.text(),
+                ed.edit_revision(),
+                ed.tab_size(),
+            )
+        };
+        let mut ctx = RequestContext {
+            uri: document_uri.map(str::to_string),
+            workspace_root: workspace_root.map(str::to_string),
+            version: rev,
+            language_id: Some(lang_id.clone()),
+            trigger_character: None,
+        };
+        let mut def_to_emit: Option<SourceLocation> = None;
+        let mut changed = false;
+
+        for req in requests {
+            match req {
+                EditorIntelligenceRequest::Completion { pos, trigger } => {
+                    ctx.trigger_character = trigger;
+                    let items = reg.provide_completions_with_context(&lang_id, &text, pos, &ctx);
+                    let mut ed = self.inner.borrow_mut();
+                    if items.is_empty() {
+                        ed.decorations_mut().completion.close();
+                    } else {
+                        ed.decorations_mut().completion =
+                            CompletionPopupState::open(pos.line, pos.col, items);
+                    }
+                    changed = true;
+                }
+                EditorIntelligenceRequest::Hover { pos } => {
+                    let info = reg.provide_hover_with_context(&lang_id, &text, pos, &ctx);
+                    let mut ed = self.inner.borrow_mut();
+                    if let Some(h) = info {
+                        ed.decorations_mut().hover = HoverPopupState::show(pos.line, pos.col, h);
+                    } else {
+                        ed.decorations_mut().hover.hide();
+                    }
+                    changed = true;
+                }
+                EditorIntelligenceRequest::Definition { pos } => {
+                    let locs = reg.provide_definition(&lang_id, &text, pos, &ctx);
+                    if let Some(first) = locs.into_iter().next() {
+                        if document_uri.is_some_and(|u| u == first.uri) {
+                            let mut ed = self.inner.borrow_mut();
+                            ed.set_cursor(Position::new(first.line, first.col));
+                            ed.ensure_cursor_visible();
+                            changed = true;
+                        }
+                        def_to_emit = Some(first);
+                    }
+                }
+                EditorIntelligenceRequest::SignatureHelp { pos } => {
+                    let help = reg.provide_signature_help(&lang_id, &text, pos, &ctx);
+                    let mut ed = self.inner.borrow_mut();
+                    if let Some(h) = help {
+                        ed.decorations_mut().signature_help =
+                            SignatureHelpPopupState::show(pos.line, pos.col, h);
+                    } else {
+                        ed.decorations_mut().signature_help.hide();
+                    }
+                    changed = true;
+                }
+                EditorIntelligenceRequest::CodeActions { start, end } => {
+                    let actions = reg.provide_code_actions(&lang_id, &text, (start, end), &ctx);
+                    let mut ed = self.inner.borrow_mut();
+                    if actions.is_empty() {
+                        ed.decorations_mut().code_actions.close();
+                    } else {
+                        ed.decorations_mut().code_actions =
+                            CodeActionPopupState::open(start.line, start.col, actions);
+                    }
+                    changed = true;
+                }
+                EditorIntelligenceRequest::FormatDocument => {
+                    if let Some(formatted) =
+                        reg.format_document_with_context(&lang_id, &text, tab_size, &ctx)
+                    {
+                        self.inner.borrow_mut().set_text(&formatted);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let (Some(cb), Some(loc)) = (on_goto_definition, def_to_emit) {
+            cb(loc);
+        }
+        if changed {
+            self.notify();
+        }
+    }
 }
 
 /// Reactive Strata hook returning a raw, zero-grammar [`CodeEditorHandle`] across re-renders.
 pub fn use_code_editor_raw(initial_text: &str) -> CodeEditorHandle {
+    #[cfg(feature = "builtin-lsp")]
+    type EditorHookState = (
+        Rc<RefCell<CodeEditor>>,
+        Rc<std::cell::Cell<bool>>,
+        Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<LspAttachment>>>,
+    );
+    #[cfg(not(feature = "builtin-lsp"))]
     type EditorHookState = (
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
@@ -328,6 +789,24 @@ pub fn use_code_editor_raw(initial_text: &str) -> CodeEditorHandle {
     );
     let shared_ref = use_ref::<Option<EditorHookState>>(None);
     let revision = use_signal(0u64);
+    #[cfg(feature = "builtin-lsp")]
+    let (shared, minimap_dragging, measured_vh, lsp_att) = shared_ref.with_mut(|slot| {
+        let entry = slot.get_or_insert_with(|| {
+            (
+                Rc::new(RefCell::new(CodeEditor::new_raw(initial_text))),
+                Rc::new(std::cell::Cell::new(false)),
+                Rc::new(std::cell::Cell::new(None)),
+                Rc::new(RefCell::new(None)),
+            )
+        });
+        (
+            Rc::clone(&entry.0),
+            Rc::clone(&entry.1),
+            Rc::clone(&entry.2),
+            Rc::clone(&entry.3),
+        )
+    });
+    #[cfg(not(feature = "builtin-lsp"))]
     let (shared, minimap_dragging, measured_vh) = shared_ref.with_mut(|slot| {
         let entry = slot.get_or_insert_with(|| {
             (
@@ -342,12 +821,27 @@ pub fn use_code_editor_raw(initial_text: &str) -> CodeEditorHandle {
             Rc::clone(&entry.2),
         )
     });
-    CodeEditorHandle::from_parts(shared, revision, minimap_dragging, measured_vh)
+    CodeEditorHandle::from_parts(
+        shared,
+        revision,
+        minimap_dragging,
+        measured_vh,
+        #[cfg(feature = "builtin-lsp")]
+        lsp_att,
+    )
 }
 
 /// Reactive Strata hook returning a persistent [`CodeEditorHandle`] across component re-renders.
 #[cfg(feature = "builtin-syntax")]
 pub fn use_code_editor(initial_text: &str, language: Language) -> CodeEditorHandle {
+    #[cfg(feature = "builtin-lsp")]
+    type EditorHookState = (
+        Rc<RefCell<CodeEditor>>,
+        Rc<std::cell::Cell<bool>>,
+        Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<LspAttachment>>>,
+    );
+    #[cfg(not(feature = "builtin-lsp"))]
     type EditorHookState = (
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
@@ -355,6 +849,24 @@ pub fn use_code_editor(initial_text: &str, language: Language) -> CodeEditorHand
     );
     let shared_ref = use_ref::<Option<EditorHookState>>(None);
     let revision = use_signal(0u64);
+    #[cfg(feature = "builtin-lsp")]
+    let (shared, minimap_dragging, measured_vh, lsp_att) = shared_ref.with_mut(|slot| {
+        let entry = slot.get_or_insert_with(|| {
+            (
+                Rc::new(RefCell::new(CodeEditor::new(initial_text, language))),
+                Rc::new(std::cell::Cell::new(false)),
+                Rc::new(std::cell::Cell::new(None)),
+                Rc::new(RefCell::new(None)),
+            )
+        });
+        (
+            Rc::clone(&entry.0),
+            Rc::clone(&entry.1),
+            Rc::clone(&entry.2),
+            Rc::clone(&entry.3),
+        )
+    });
+    #[cfg(not(feature = "builtin-lsp"))]
     let (shared, minimap_dragging, measured_vh) = shared_ref.with_mut(|slot| {
         let entry = slot.get_or_insert_with(|| {
             (
@@ -369,7 +881,14 @@ pub fn use_code_editor(initial_text: &str, language: Language) -> CodeEditorHand
             Rc::clone(&entry.2),
         )
     });
-    CodeEditorHandle::from_parts(shared, revision, minimap_dragging, measured_vh)
+    CodeEditorHandle::from_parts(
+        shared,
+        revision,
+        minimap_dragging,
+        measured_vh,
+        #[cfg(feature = "builtin-lsp")]
+        lsp_att,
+    )
 }
 
 /// Drop-in Monaco-class interactive `<CodeEditorWidget>` Strata component.
@@ -477,6 +996,23 @@ pub fn render_interactive_editor(
 ) -> NodeBlueprint {
     // Subscribe to reactive revision changes.
     let _rev = handle.version();
+
+    // Auto-attach options.lsp_client if configured and drain queued LSP events non-blockingly.
+    #[cfg(feature = "builtin-lsp")]
+    {
+        if let (Some(client), Some(uri)) = (&options.lsp_client, &options.document_uri) {
+            let needs_attach = {
+                let att = handle.lsp_attachment.borrow();
+                att.as_ref()
+                    .is_none_or(|a| !Arc::ptr_eq(&a.client, client) || a.uri != *uri)
+            };
+            if needs_attach {
+                let lang_str = handle.inner.borrow().language_id().as_str().to_string();
+                handle.attach_lsp(Arc::clone(client), uri.clone(), lang_str);
+            }
+        }
+        let _ = handle.poll_intelligence_inner(options.on_goto_definition.as_ref(), false);
+    }
 
     const DEFAULT_AUTO_VIEWPORT_HEIGHT: f32 = 480.0;
     let auto_measure = options.viewport_height.is_none();
@@ -813,6 +1349,29 @@ pub fn render_interactive_editor(
             .map(|sel| sel.focus.col)
             .collect();
 
+        let line_char_len = line_str.chars().count();
+        let line_diag_spans: Vec<(usize, usize, DiagnosticSeverity)> = line_diags
+            .iter()
+            .map(|d| {
+                let s = if logical_line == d.start.line {
+                    d.start.col.min(line_char_len)
+                } else {
+                    0
+                };
+                let e = if logical_line == d.end.line {
+                    d.end.col.min(line_char_len)
+                } else {
+                    line_char_len
+                };
+                let end = if e <= s {
+                    (s + 1).min(line_char_len.max(1))
+                } else {
+                    e
+                };
+                (s, end, d.severity)
+            })
+            .collect();
+
         let mut code_spans = build_themed_line_spans(
             line_str,
             &tokens,
@@ -824,7 +1383,7 @@ pub fn render_interactive_editor(
                 .filter(|p| p.line == logical_line)
                 .map(|p| p.col),
             &line_carets,
-            line_diag_sev,
+            &line_diag_spans,
             &color_swatches,
             &inlay_hints,
             effective_lh,
@@ -1135,8 +1694,133 @@ pub fn render_interactive_editor(
         }
     }
 
+    // Optional Floating Signature Help Card (`Ctrl+Shift+Space` / `(` / `,`)
+    if ed.decorations().signature_help.visible {
+        if let Some(help) = &ed.decorations().signature_help.help {
+            if let Some(sig) = help
+                .signatures
+                .get(help.active_signature)
+                .or_else(|| help.signatures.first())
+            {
+                let sh = &ed.decorations().signature_help;
+                let anchor_row = ed
+                    .logical_to_display_row(sh.anchor_line)
+                    .unwrap_or(sh.anchor_line);
+                let top_px = (anchor_row as f32 * effective_lh - scroll_top - 42.0)
+                    .clamp(4.0, (effective_vh - 64.0).max(4.0));
+                let left_px = (gutter_width + 10.0 + sh.anchor_col as f32 * ed.char_width())
+                    .clamp(gutter_width + 8.0, 480.0);
+
+                let mut sh_kids = vec![NodeBlueprint::element(
+                    Tag::Div,
+                    vec!["font-semibold whitespace-pre-wrap".to_string()],
+                    vec![Attribute::property(
+                        "style",
+                        format!("color: {};", theme.caret),
+                    )],
+                    vec![NodeBlueprint::text(sig.label.clone())],
+                )];
+                if let Some(doc) = &sig.documentation {
+                    if !doc.is_empty() {
+                        sh_kids.push(NodeBlueprint::element(
+                            Tag::Div,
+                            vec!["text-[11px] opacity-85 pt-0.5 whitespace-pre-wrap".to_string()],
+                            Vec::new(),
+                            vec![NodeBlueprint::text(doc.clone())],
+                        ));
+                    }
+                }
+                viewport_children.push(NodeBlueprint::element(
+                    Tag::Div,
+                    vec!["absolute rounded border px-2.5 py-1 text-xs font-mono shadow-lg z-30 max-w-[520px] flex flex-col".to_string()],
+                    vec![
+                        Attribute::property("data-editor-signature-help-popup", "true"),
+                        Attribute::property(
+                            "style",
+                            format!(
+                                "top: {:.1}px; left: {:.1}px; background-color: {}; color: {}; border-color: {};",
+                                top_px, left_px, theme.panel_bg, theme.fg, theme.panel_border
+                            ),
+                        ),
+                    ],
+                    sh_kids,
+                ));
+            }
+        }
+    }
+
+    // Optional Code Action / Quick Fix Popup (`Ctrl+.`)
+    if ed.decorations().code_actions.visible && !ed.decorations().code_actions.actions.is_empty() {
+        let ca = &ed.decorations().code_actions;
+        let anchor_row = ed
+            .logical_to_display_row(ca.anchor_line)
+            .unwrap_or(ca.anchor_line);
+        let top_px = ((anchor_row + 1) as f32 * effective_lh - scroll_top)
+            .clamp(4.0, (effective_vh - 120.0).max(4.0));
+        let left_px = (gutter_width + 10.0 + ca.anchor_col as f32 * ed.char_width())
+            .clamp(gutter_width + 8.0, 480.0);
+
+        let mut action_rows = Vec::new();
+        for (idx, action) in ca.actions.iter().take(10).enumerate() {
+            let is_sel = idx == ca.selected;
+            let h_ca = handle.clone();
+            let on_ca = options.on_code_action.clone();
+            let on_chg = options.on_change.clone();
+            let row_bg = if is_sel {
+                theme.selection_bg.as_str()
+            } else {
+                "transparent"
+            };
+            action_rows.push(NodeBlueprint::element(
+                Tag::Div,
+                vec!["flex items-center px-2 py-1 cursor-pointer whitespace-nowrap text-xs font-mono".to_string()],
+                vec![
+                    Attribute::property("data-code-action-item", action.title.clone()),
+                    Attribute::property("data-selected", if is_sel { "true" } else { "false" }),
+                    Attribute::property("style", format!("background-color: {row_bg}; color: {};", theme.fg)),
+                    Attribute::event_listener(EventType::Click, move |e: Event| {
+                        e.stop_propagation();
+                        let mut updated_text: Option<String> = None;
+                        let accepted = h_ca.with_editor_mut(|editor| {
+                            editor.decorations_mut().code_actions.selected = idx;
+                            let res = editor.accept_code_action();
+                            if res.is_some() && on_chg.is_some() {
+                                updated_text = Some(editor.text());
+                            }
+                            res
+                        });
+                        if let (Some(cb), Some(act)) = (&on_ca, accepted) {
+                            cb(act);
+                        }
+                        if let (Some(cb), Some(txt)) = (&on_chg, updated_text) {
+                            cb(txt);
+                        }
+                    }),
+                ],
+                vec![NodeBlueprint::text(action.title.clone())],
+            ));
+        }
+
+        viewport_children.push(NodeBlueprint::element(
+            Tag::Div,
+            vec!["absolute flex flex-col rounded border shadow-lg z-30 min-w-[220px] max-w-[440px] overflow-hidden".to_string()],
+            vec![
+                Attribute::property("data-editor-code-action-popup", "true"),
+                Attribute::property(
+                    "style",
+                    format!(
+                        "top: {:.1}px; left: {:.1}px; background-color: {}; border-color: {};",
+                        top_px, left_px, theme.panel_bg, theme.panel_border
+                    ),
+                ),
+            ],
+            action_rows,
+        ));
+    }
+
     // Main virtualized viewport pane with exact coordinate frame, I-beam cursor, pointer capture,
-    // double/triple-click drag, Alt+Click / Ctrl+Click multi-cursor, and right-click context hook.
+    // double/triple-click drag, Alt+Click / Ctrl+Click multi-cursor, Ctrl+Click go-to-definition,
+    // and right-click context hook.
     let code_left_offset = if options.show_line_numbers || options.show_fold_gutter {
         gutter_width + 10.0
     } else {
@@ -1148,6 +1832,10 @@ pub fn render_interactive_editor(
     let h_wheel = handle.clone();
     let on_ctx = options.on_context_menu.clone();
     let on_focus_down = options.on_focus.clone();
+    let reg_down = options.language_registry.clone();
+    let doc_uri_down = options.document_uri.clone();
+    let ws_root_down = options.workspace_root.clone();
+    let on_def_down = options.on_goto_definition.clone();
     let flex_fill = auto_measure || options.class.contains("flex-1");
     let viewport_style = if flex_fill {
         format!("font-size: {:.1}px;", options.font_size)
@@ -1182,6 +1870,12 @@ pub fn render_interactive_editor(
                 }
                 return;
             }
+            // Ctrl+Click (or Cmd+Click) Go-to-Definition when multi-cursor modifier is Alt
+            let trigger_def = (e.ctrl_key || e.meta_key)
+                && !e.alt_key
+                && !e.shift_key
+                && e.button == 0
+                && h_down.inner.borrow().multi_cursor_modifier() != MultiCursorModifier::CtrlCmd;
             e.set_pointer_capture(e.pointer_id);
             h_down.with_editor_mut(|editor| {
                 editor.handle_pointer_down_ex(
@@ -1194,7 +1888,19 @@ pub fn render_interactive_editor(
                     e.button,
                     code_left_offset,
                 );
+                if trigger_def {
+                    let pos = editor.cursors().primary().focus;
+                    editor.push_intelligence_request(EditorIntelligenceRequest::Definition { pos });
+                }
             });
+            if trigger_def {
+                h_down.flush_intelligence_requests(
+                    reg_down.as_ref(),
+                    doc_uri_down.as_deref(),
+                    ws_root_down.as_deref(),
+                    on_def_down.as_ref(),
+                );
+            }
         }),
         Attribute::event_listener(EventType::MouseMove, move |e: Event| {
             if e.buttons & 1 != 0 {
@@ -1337,6 +2043,14 @@ pub fn render_interactive_editor(
     let on_change_key = options.on_change.clone();
     let h_input = handle.clone();
     let on_change_input = options.on_change.clone();
+    let reg_key = options.language_registry.clone();
+    let doc_uri_key = options.document_uri.clone();
+    let ws_root_key = options.workspace_root.clone();
+    let on_def_key = options.on_goto_definition.clone();
+    let reg_input = options.language_registry.clone();
+    let doc_uri_input = options.document_uri.clone();
+    let ws_root_input = options.workspace_root.clone();
+    let on_def_input = options.on_goto_definition.clone();
     let base_root_classes = if auto_measure {
         "strata-code-editor flex flex-col flex-1 min-h-0 font-mono rounded-lg border overflow-hidden relative outline-none"
     } else {
@@ -1381,6 +2095,12 @@ pub fn render_interactive_editor(
                 if handled {
                     e.prevent_default();
                     e.stop_propagation();
+                    h_key.flush_intelligence_requests(
+                        reg_key.as_ref(),
+                        doc_uri_key.as_deref(),
+                        ws_root_key.as_deref(),
+                        on_def_key.as_ref(),
+                    );
                     if let (Some(cb), Some(text)) = (&on_change_key, mutated_text) {
                         cb(text);
                     }
@@ -1402,6 +2122,12 @@ pub fn render_interactive_editor(
                 if handled {
                     e.prevent_default();
                     e.stop_propagation();
+                    h_input.flush_intelligence_requests(
+                        reg_input.as_ref(),
+                        doc_uri_input.as_deref(),
+                        ws_root_input.as_deref(),
+                        on_def_input.as_ref(),
+                    );
                     if let (Some(cb), Some(text)) = (&on_change_input, mutated_text) {
                         cb(text);
                     }
@@ -1610,7 +2336,7 @@ fn build_themed_line_spans(
     selections: &[(usize, usize)],
     matching_bracket_col: Option<usize>,
     carets: &[usize],
-    line_diag_sev: Option<DiagnosticSeverity>,
+    line_diag_spans: &[(usize, usize, DiagnosticSeverity)],
     color_swatches: &[&DetectedColor],
     inlay_hints: &[&InlayHint],
     line_height: f32,
@@ -1656,7 +2382,12 @@ fn build_themed_line_spans(
                 ));
             }
         }
-        if let Some(sev) = line_diag_sev {
+        if let Some(sev) = line_diag_spans
+            .iter()
+            .filter(|&&(ds, de, _)| char_start < de && char_end > ds)
+            .map(|&(_, _, s)| s)
+            .max()
+        {
             style.push_str(&format!(
                 " border-bottom: 2px dotted {};",
                 theme.diagnostic_css(sev)
@@ -1718,8 +2449,8 @@ fn build_themed_line_spans(
         }
     }
 
-    // 1b. Split base runs at exact selection, search match, and matching-bracket column
-    //     boundaries so partial-word and raw-plaintext selections highlight exact characters.
+    // 1b. Split base runs at exact selection, search match, diagnostic, and matching-bracket column
+    //     boundaries so partial-word highlights and LSP squiggles align to exact characters.
     let mut split_cols: Vec<usize> = Vec::new();
     for &(s, e) in selections {
         split_cols.push(s.min(line_chars));
@@ -1728,6 +2459,10 @@ fn build_themed_line_spans(
     for &(_, m) in search_matches {
         split_cols.push(m.start.col.min(line_chars));
         split_cols.push(m.end.col.min(line_chars));
+    }
+    for &(ds, de, _) in line_diag_spans {
+        split_cols.push(ds.min(line_chars));
+        split_cols.push(de.min(line_chars));
     }
     if let Some(b_col) = matching_bracket_col {
         split_cols.push(b_col.min(line_chars));
