@@ -26,6 +26,7 @@ pub mod lsp;
 pub mod markdown;
 pub mod minimap;
 pub mod model;
+pub mod python_fallback;
 pub mod search;
 pub mod soft_wrap;
 #[cfg(feature = "builtin-syntax")]
@@ -62,6 +63,11 @@ pub use language::{
 };
 #[cfg(feature = "builtin-lsp-cpp")]
 pub use lsp::{register_clangd_extension, ClangdConfig, CLANGD_TRIGGER_SEQUENCES};
+#[cfg(feature = "builtin-lsp-python")]
+pub use lsp::{
+    register_pylsp_extension, register_pyright_extension, register_python_lsp_extension,
+    PyrightConfig, PythonLspBackend, PythonLspConfig, VirtualPythonStub, PYTHON_TRIGGER_SEQUENCES,
+};
 #[cfg(feature = "builtin-lsp-rust")]
 pub use lsp::{
     register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
@@ -80,6 +86,7 @@ pub use minimap::{
     render_minimap_canvas_commands_cached, MinimapCache, MinimapConfig, MinimapMetrics,
 };
 pub use model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
+pub use python_fallback::{register_python_fallback_provider, PythonFallbackProvider};
 pub use search::{FindReplaceState, SearchMatch};
 pub use soft_wrap::{logical_to_visual, visual_to_logical, wrap_logical_line, VisualLine};
 #[cfg(feature = "builtin-syntax")]
@@ -125,6 +132,12 @@ pub mod prelude {
     };
     #[cfg(feature = "builtin-lsp-cpp")]
     pub use crate::lsp::{register_clangd_extension, ClangdConfig, CLANGD_TRIGGER_SEQUENCES};
+    #[cfg(feature = "builtin-lsp-python")]
+    pub use crate::lsp::{
+        register_pylsp_extension, register_pyright_extension, register_python_lsp_extension,
+        PyrightConfig, PythonLspBackend, PythonLspConfig, VirtualPythonStub,
+        PYTHON_TRIGGER_SEQUENCES,
+    };
     #[cfg(feature = "builtin-lsp-rust")]
     pub use crate::lsp::{
         register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
@@ -143,6 +156,7 @@ pub mod prelude {
         render_minimap_canvas_commands_cached, MinimapCache, MinimapConfig, MinimapMetrics,
     };
     pub use crate::model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
+    pub use crate::python_fallback::{register_python_fallback_provider, PythonFallbackProvider};
     pub use crate::search::{FindReplaceState, SearchMatch};
     pub use crate::soft_wrap::{
         logical_to_visual, visual_to_logical, wrap_logical_line, VisualLine,

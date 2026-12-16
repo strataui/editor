@@ -915,11 +915,20 @@ impl LspClient {
                     | "client/registerCapability"
                     | "client/unregisterCapability" => Value::Null,
                     "workspace/configuration" => {
-                        let count = params
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map_or(1, Vec::len);
-                        Value::Array(vec![init_options.clone(); count])
+                        let items = params.get("items").and_then(Value::as_array);
+                        match items {
+                            Some(arr) if !arr.is_empty() => Value::Array(
+                                arr.iter()
+                                    .map(|item| {
+                                        resolve_configuration_section(
+                                            init_options,
+                                            item.get("section").and_then(Value::as_str),
+                                        )
+                                    })
+                                    .collect(),
+                            ),
+                            _ => Value::Array(vec![init_options.clone()]),
+                        }
                     }
                     "workspace/applyEdit" => json!({ "applied": false }),
                     _ => Value::Null,
@@ -1452,4 +1461,18 @@ impl FormattingProvider for LspLanguageAdapter {
         }
         Some(buf.to_text())
     }
+}
+
+fn resolve_configuration_section(init_options: &Value, section: Option<&str>) -> Value {
+    let Some(section) = section.map(str::trim).filter(|s| !s.is_empty()) else {
+        return init_options.clone();
+    };
+    let mut cursor = init_options;
+    for part in section.split('.') {
+        match cursor.get(part) {
+            Some(next) => cursor = next,
+            None => return init_options.clone(),
+        }
+    }
+    cursor.clone()
 }

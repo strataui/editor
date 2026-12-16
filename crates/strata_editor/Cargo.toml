@@ -12,7 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["builtin-syntax", "builtin-lsp-cpp", "builtin-lsp-rust"]
+default = ["builtin-syntax", "builtin-lsp-cpp", "builtin-lsp-rust", "builtin-lsp-python"]
 builtin-syntax = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",
@@ -23,6 +23,7 @@ builtin-syntax = [
 builtin-lsp = []
 builtin-lsp-cpp = ["builtin-lsp"]
 builtin-lsp-rust = ["builtin-lsp"]
+builtin-lsp-python = ["builtin-lsp"]
 
 [dependencies]
 strata-dom = { workspace = true }

@@ -502,6 +502,7 @@ pub fn default_enclosing_scopes(buffer: &LineBuffer, top_line: usize) -> Vec<Sti
 pub enum CompletionItemKind {
     Function,
     Method,
+    Class,
     Struct,
     Enum,
     Interface,
@@ -520,6 +521,7 @@ impl CompletionItemKind {
     pub const fn short_badge(self) -> &'static str {
         match self {
             Self::Function | Self::Method => "fn",
+            Self::Class => "cl",
             Self::Struct => "st",
             Self::Enum => "en",
             Self::Interface => "tr",
@@ -1312,5 +1314,12 @@ impl LanguageRegistry {
             out.extend(p.provide_colors(line_idx, line_text));
         }
         out
+    }
+
+    /// Registers the built-in pure-Rust Python fallback IntelliSense provider (keywords,
+    /// stdlib builtins, and local file `def`/`class`/variable symbols) for completions,
+    /// hover, signature help, and document symbols.
+    pub fn register_python_fallback(&self) -> Arc<crate::python_fallback::PythonFallbackProvider> {
+        crate::python_fallback::register_python_fallback_provider(self)
     }
 }
