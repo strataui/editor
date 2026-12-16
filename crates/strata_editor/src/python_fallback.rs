@@ -1171,12 +1171,40 @@ fn extract_local_symbols(text: &str) -> Vec<LocalPythonSymbol> {
                     },
                     detail: Some(sig.clone()),
                     signature: Some(sig),
-                    params,
+                    params: params.clone(),
                     doc,
                     line: line_idx,
                     col: indent + prefix_len,
-                    parent_class: enclosing_class,
+                    parent_class: enclosing_class.clone(),
                 });
+                // Also expose function parameters as local variable completions (e.g. `err`, `dt`)
+                for param in &params {
+                    let p_name = param
+                        .trim_start_matches('*')
+                        .split([':', '='])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !p_name.is_empty()
+                        && p_name != "self"
+                        && p_name != "cls"
+                        && p_name.chars().next().is_some_and(is_ident_start)
+                        && p_name.chars().all(is_ident_char)
+                    {
+                        symbols.push(LocalPythonSymbol {
+                            name: p_name.to_string(),
+                            kind: CompletionItemKind::Variable,
+                            symbol_kind: SymbolKind::Variable,
+                            detail: Some(format!("parameter {param}")),
+                            signature: None,
+                            params: Vec::new(),
+                            doc: None,
+                            line: line_idx,
+                            col: indent + prefix_len,
+                            parent_class: enclosing_class.clone(),
+                        });
+                    }
+                }
             }
             continue;
         }

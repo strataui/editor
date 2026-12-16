@@ -1322,4 +1322,11 @@ impl LanguageRegistry {
     pub fn register_python_fallback(&self) -> Arc<crate::python_fallback::PythonFallbackProvider> {
         crate::python_fallback::register_python_fallback_provider(self)
     }
+
+    /// Registers built-in pure-Rust fallback IntelliSense providers for **all** core languages
+    /// (`python`, `cpp`, `c`, `rust`, `typescript`, `javascript`) for completions, hover,
+    /// signature help, and document symbols.
+    pub fn register_builtin_intellisense(&self) {
+        crate::builtin_intellisense::register_builtin_intellisense_providers(self);
+    }
 }

@@ -3825,9 +3825,103 @@ impl CodeEditor {
         }
         if self.paste_text(text) {
             self.ensure_cursor_visible();
+            if text.len() <= 32 {
+                let single_ch = if text.chars().count() == 1 {
+                    text.chars().next()
+                } else {
+                    None
+                };
+                self.queue_auto_intelligence_after_edit(single_ch);
+            }
             true
         } else {
             false
+        }
+    }
+
+    /// Queues VS Code / Monaco-style automatic IntelliSense requests (completions &
+    /// signature help) after typing or backspacing.
+    fn queue_auto_intelligence_after_edit(&mut self, typed_char: Option<char>) {
+        if self.read_only {
+            return;
+        }
+        let pos = self.cursors.primary().focus;
+        let line_prefix: String = self
+            .buffer
+            .line(pos.line)
+            .map(|l| l.chars().take(pos.col).collect())
+            .unwrap_or_default();
+
+        if matches!(typed_char, Some('(' | ',')) {
+            self.decorations.completion.close();
+            self.pending_intelligence_requests
+                .push(EditorIntelligenceRequest::SignatureHelp { pos });
+            return;
+        }
+        if typed_char == Some(')') {
+            self.decorations.signature_help.hide();
+            self.decorations.completion.close();
+            return;
+        }
+        if line_prefix.ends_with("->") {
+            self.pending_intelligence_requests
+                .push(EditorIntelligenceRequest::Completion {
+                    pos,
+                    trigger: Some("->".to_string()),
+                });
+            return;
+        }
+        if line_prefix.ends_with("::") {
+            self.pending_intelligence_requests
+                .push(EditorIntelligenceRequest::Completion {
+                    pos,
+                    trigger: Some("::".to_string()),
+                });
+            return;
+        }
+        if let Some(ch @ ('.' | '<' | '/' | '@')) = typed_char {
+            self.pending_intelligence_requests
+                .push(EditorIntelligenceRequest::Completion {
+                    pos,
+                    trigger: Some(ch.to_string()),
+                });
+            return;
+        }
+
+        // Extract trailing identifier prefix before cursor (UTF-8 safe)
+        let ident_start = line_prefix
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        let ident = &line_prefix[ident_start..];
+        let valid_ident = !ident.is_empty()
+            && ident
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+
+        match typed_char {
+            Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => {
+                if valid_ident {
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::Completion { pos, trigger: None });
+                } else {
+                    self.decorations.completion.close();
+                }
+            }
+            None => {
+                // Backspace / edit: keep or trigger completions while editing an identifier
+                if valid_ident {
+                    self.pending_intelligence_requests
+                        .push(EditorIntelligenceRequest::Completion { pos, trigger: None });
+                } else {
+                    self.decorations.completion.close();
+                }
+            }
+            Some(_) => {
+                self.decorations.completion.close();
+            }
         }
     }
 
@@ -4201,6 +4295,7 @@ impl CodeEditor {
                 if !self.read_only {
                     self.delete_backwards();
                     self.ensure_cursor_visible();
+                    self.queue_auto_intelligence_after_edit(None);
                 }
                 true
             }
@@ -4227,37 +4322,7 @@ impl CodeEditor {
                         if !self.read_only {
                             self.insert_char(ch);
                             self.ensure_cursor_visible();
-                            let pos = self.cursors.primary().focus;
-                            let line_prefix: String = self
-                                .buffer
-                                .line(pos.line)
-                                .map(|l| l.chars().take(pos.col).collect())
-                                .unwrap_or_default();
-                            if matches!(ch, '(' | ',') {
-                                self.pending_intelligence_requests
-                                    .push(EditorIntelligenceRequest::SignatureHelp { pos });
-                            } else if line_prefix.ends_with("->") {
-                                self.pending_intelligence_requests.push(
-                                    EditorIntelligenceRequest::Completion {
-                                        pos,
-                                        trigger: Some("->".to_string()),
-                                    },
-                                );
-                            } else if line_prefix.ends_with("::") {
-                                self.pending_intelligence_requests.push(
-                                    EditorIntelligenceRequest::Completion {
-                                        pos,
-                                        trigger: Some("::".to_string()),
-                                    },
-                                );
-                            } else if matches!(ch, '.' | '<' | '/') {
-                                self.pending_intelligence_requests.push(
-                                    EditorIntelligenceRequest::Completion {
-                                        pos,
-                                        trigger: Some(ch.to_string()),
-                                    },
-                                );
-                            }
+                            self.queue_auto_intelligence_after_edit(Some(ch));
                         }
                         return true;
                     }

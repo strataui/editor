@@ -12,6 +12,7 @@
 //! and CJK IME composition.
 
 pub mod buffer;
+pub mod builtin_intellisense;
 pub mod clipboard;
 pub mod code_editor;
 pub mod cursor;
@@ -38,6 +39,7 @@ pub use buffer::{
     byte_col_to_char_col, byte_col_to_utf16, char_col_to_byte_col, char_col_to_utf16,
     utf16_to_byte_col, utf16_to_char_col, LineBuffer, TextRope,
 };
+pub use builtin_intellisense::{register_builtin_intellisense_providers, BuiltinLangProvider};
 pub use clipboard::{ClipboardBridge, ClipboardPayload};
 pub use code_editor::{
     CodeEditor, EditorIntelligenceRequest, MultiCursorModifier, PointerDragMode, RenderWhitespace,
@@ -73,12 +75,17 @@ pub use lsp::{
     register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
     RUST_ANALYZER_TRIGGER_SEQUENCES,
 };
+#[cfg(feature = "builtin-lsp-ts")]
+pub use lsp::{
+    register_javascript_extension, register_typescript_extension, TypeScriptLspConfig,
+    TYPESCRIPT_TRIGGER_SEQUENCES,
+};
 #[cfg(feature = "builtin-lsp")]
 pub use lsp::{
-    file_uri_to_path, path_to_file_uri, strip_lsp_snippet, LspClient, LspClientConfig,
-    LspClientState, LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter,
-    LspRequestKind, LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary,
-    TextDocumentSyncKind,
+    file_uri_to_path, path_to_file_uri, strip_lsp_snippet, CustomServerFactory,
+    LanguageServerManager, LanguageServerStatus, LspClient, LspClientConfig, LspClientState,
+    LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter, LspRequestKind,
+    LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary, TextDocumentSyncKind,
 };
 pub use markdown::{from_markdown, to_markdown};
 pub use minimap::{
@@ -103,6 +110,9 @@ pub mod prelude {
     pub use crate::buffer::{
         byte_col_to_char_col, byte_col_to_utf16, char_col_to_byte_col, char_col_to_utf16,
         utf16_to_byte_col, utf16_to_char_col, LineBuffer, TextRope,
+    };
+    pub use crate::builtin_intellisense::{
+        register_builtin_intellisense_providers, BuiltinLangProvider,
     };
     pub use crate::clipboard::{ClipboardBridge, ClipboardPayload};
     pub use crate::code_editor::{
@@ -143,12 +153,17 @@ pub mod prelude {
         register_rust_analyzer_extension, RustAnalyzerConfig, RustAnalyzerFeatures,
         RUST_ANALYZER_TRIGGER_SEQUENCES,
     };
+    #[cfg(feature = "builtin-lsp-ts")]
+    pub use crate::lsp::{
+        register_javascript_extension, register_typescript_extension, TypeScriptLspConfig,
+        TYPESCRIPT_TRIGGER_SEQUENCES,
+    };
     #[cfg(feature = "builtin-lsp")]
     pub use crate::lsp::{
-        file_uri_to_path, path_to_file_uri, strip_lsp_snippet, LspClient, LspClientConfig,
-        LspClientState, LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter,
-        LspRequestKind, LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary,
-        TextDocumentSyncKind,
+        file_uri_to_path, path_to_file_uri, strip_lsp_snippet, CustomServerFactory,
+        LanguageServerManager, LanguageServerStatus, LspClient, LspClientConfig, LspClientState,
+        LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter, LspRequestKind,
+        LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary, TextDocumentSyncKind,
     };
     pub use crate::markdown::{from_markdown, to_markdown};
     pub use crate::minimap::{

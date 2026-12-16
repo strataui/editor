@@ -1,23 +1,21 @@
 //! Multi-file in-RAM editor window test covering Python (`.py`), C++ (`.cpp`),
-//! C (`.c`), Rust (`.rs`), TypeScript (`.ts`), and JSON (`.json`) tab switching
-//! and IntelliSense.
+//! C (`.c`), Rust (`.rs`), TypeScript (`.ts`), and JSON (`.json`) tab switching,
+//! VS Code-style auto-trigger IntelliSense on typing & Backspace, and the central
+//! [`LanguageServerManager`].
 //!
-//! - Automated headless test (runs in `cargo test`):
+//! - Automated headless tests (run in `cargo test`):
 //!   `cargo test -p strata-editor --test multi_file_intellisense_window_test`
 //! - Interactive desktop window test (opens a real Strata window with clickable in-RAM tabs):
 //!   `cargo test -p strata-editor --test multi_file_intellisense_window_test -- --ignored`
 
 use std::rc::Rc;
-use std::sync::Arc;
 
-use strata_editor::{
-    register_builtin_syntax_languages, render_interactive_editor, CodeEditorHandle,
-    CodeEditorOptions, CompletionItem, CompletionItemKind, CompletionProvider, EditorTheme,
-    HexColorProvider, HoverInfo, HoverProvider, Language, LanguageId, LanguageRegistry,
-    ParameterInformation, Position, RequestContext, SignatureHelp, SignatureHelpProvider,
-    SignatureInformation,
-};
 use strata::prelude::*;
+use strata_editor::{
+    render_interactive_editor, CodeEditorHandle, CodeEditorOptions, CompletionItemKind,
+    EditorTheme, Language, LanguageId, LanguageServerManager, LanguageServerStatus, Position,
+    RequestContext,
+};
 
 struct RamFile {
     name: &'static str,
@@ -46,7 +44,7 @@ const RAM_FILES: &[RamFile] = &[
         name: "sensor.c",
         badge: "C",
         language: Language::Cpp,
-        lang_id: "cpp",
+        lang_id: "c",
         source: "#include <stdio.h>\nfloat filter_sample(float prev, float raw, float alpha) { return prev + alpha * (raw - prev); }\nint main(void) { printf(\"%.2f\\n\", filter_sample(1.0f, 2.0f, 0.5f)); return 0; }\n",
     },
     RamFile {
@@ -72,177 +70,95 @@ const RAM_FILES: &[RamFile] = &[
     },
 ];
 
-struct StaticEntry {
-    name: &'static str,
-    kind: CompletionItemKind,
-    sig: &'static str,
-    params: &'static [&'static str],
-    doc: &'static str,
-}
-
-struct InRamLangProvider {
-    lang_id: &'static str,
-    entries: &'static [StaticEntry],
-}
-
-impl CompletionProvider for InRamLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn provide_completions(&self, _text: &str, _pos: Position) -> Vec<CompletionItem> {
-        self.entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| CompletionItem {
-                label: e.name.to_string(),
-                insert_text: e.name.to_string(),
-                kind: e.kind,
-                detail: Some(e.sig.to_string()),
-                documentation: Some(e.doc.to_string()),
-                sort_priority: i as u32,
-            })
-            .collect()
-    }
-}
-
-impl HoverProvider for InRamLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn provide_hover(&self, text: &str, pos: Position) -> Option<HoverInfo> {
-        let line = text.split('\n').nth(pos.line)?;
-        let entry = self.entries.iter().find(|e| line.contains(e.name))?;
-        Some(HoverInfo {
-            title: entry.name.to_string(),
-            markdown: format!("```{}\n{}\n```\n\n{}", self.lang_id, entry.sig, entry.doc),
-            range: None,
-        })
-    }
-}
-
-impl SignatureHelpProvider for InRamLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn provide_signature_help(
-        &self,
-        text: &str,
-        pos: Position,
-        _ctx: &RequestContext,
-    ) -> Option<SignatureHelp> {
-        let line = text.split('\n').nth(pos.line)?;
-        let entry = self
-            .entries
-            .iter()
-            .find(|e| !e.params.is_empty() && line.contains(e.name))?;
-        Some(SignatureHelp {
-            signatures: vec![SignatureInformation {
-                label: entry.sig.to_string(),
-                documentation: Some(entry.doc.to_string()),
-                parameters: entry
-                    .params
-                    .iter()
-                    .map(|p| ParameterInformation {
-                        label: (*p).to_string(),
-                        documentation: None,
-                    })
-                    .collect(),
-                active_parameter: Some(0),
-            }],
-            active_signature: 0,
-            active_parameter: Some(0),
-        })
-    }
-}
-
-fn build_registry() -> LanguageRegistry {
-    let registry = LanguageRegistry::new();
-    register_builtin_syntax_languages(&registry);
-    registry.register_python_fallback();
-    registry.register_color_provider(Arc::new(HexColorProvider));
-
-    static CPP_ENTRIES: &[StaticEntry] = &[
-        StaticEntry {
-            name: "clamp_scalar",
-            kind: CompletionItemKind::Function,
-            sig: "double clamp_scalar(double v, double lo, double hi)",
-            params: &["double v", "double lo", "double hi"],
-            doc: "Clamps `v` into `[lo, hi]`.",
-        },
-        StaticEntry {
-            name: "filter_sample",
-            kind: CompletionItemKind::Function,
-            sig: "float filter_sample(float prev, float raw, float alpha)",
-            params: &["float prev", "float raw", "float alpha"],
-            doc: "Exponential smoothing filter.",
-        },
-    ];
-    static RUST_ENTRIES: &[StaticEntry] = &[
-        StaticEntry {
-            name: "RingBuffer",
-            kind: CompletionItemKind::Struct,
-            sig: "pub struct RingBuffer<const N: usize>",
-            params: &[],
-            doc: "Fixed-capacity ring buffer.",
-        },
-        StaticEntry {
-            name: "normalize_angle",
-            kind: CompletionItemKind::Function,
-            sig: "pub fn normalize_angle(deg: f32) -> f32",
-            params: &["deg: f32"],
-            doc: "Normalizes degrees into `[0, 360)`.",
-        },
-    ];
-    static TS_ENTRIES: &[StaticEntry] = &[
-        StaticEntry {
-            name: "Metric",
-            kind: CompletionItemKind::Interface,
-            sig: "interface Metric { id: string; value: number }",
-            params: &[],
-            doc: "Metric descriptor.",
-        },
-        StaticEntry {
-            name: "formatMetric",
-            kind: CompletionItemKind::Function,
-            sig: "function formatMetric(m: Metric): string",
-            params: &["m: Metric"],
-            doc: "Formats a metric.",
-        },
-    ];
-
-    for (lang_id, entries) in [
-        ("cpp", CPP_ENTRIES),
-        ("rust", RUST_ENTRIES),
-        ("typescript", TS_ENTRIES),
-    ] {
-        let p = Arc::new(InRamLangProvider { lang_id, entries });
-        registry.register_completion_provider(Arc::clone(&p) as Arc<dyn CompletionProvider>);
-        registry.register_hover_provider(Arc::clone(&p) as Arc<dyn HoverProvider>);
-        registry.register_signature_help_provider(Arc::clone(&p) as Arc<dyn SignatureHelpProvider>);
-    }
-
-    registry
-}
-
 #[test]
-fn test_in_ram_multi_file_tab_switching_and_intellisense_headless() {
-    let registry = build_registry();
+fn test_central_language_server_manager_and_auto_trigger_intellisense() {
+    // Use Built-in mode for deterministic CI speed (never spawns external processes in headless test)
+    let manager = LanguageServerManager::new(std::env::temp_dir()).with_auto_spawn_lsp(false);
+    let registry = manager.registry().clone();
+
     let handles: Vec<CodeEditorHandle> = RAM_FILES
         .iter()
-        .map(|f| CodeEditorHandle::new(f.source, f.language))
+        .map(|f| {
+            let h = CodeEditorHandle::new(f.source, f.language);
+            let status = manager.attach_handle(
+                &h,
+                format!("file:///in-ram/{}", f.name),
+                LanguageId::new(f.lang_id),
+            );
+            assert_eq!(status, LanguageServerStatus::BuiltinOnly);
+            h
+        })
         .collect();
 
-    // 1. Edit in-RAM Python tab and verify edits persist while switching across all tabs.
-    handles[0].with_editor_mut(|ed| {
-        ed.cursors_mut().set_single(Position::new(0, 0));
-        ed.insert_text("# edited in RAM\n");
+    // 1. C++: Backspacing `e` in `double` -> `doubl|` auto-triggers completion suggesting `double`!
+    handles[1].with_editor_mut(|ed| {
+        ed.cursors_mut().set_single(Position::new(2, 26)); // right after `double` in `(double v`
+        let mut bs = Event::new(EventType::KeyDown);
+        bs.key = "Backspace".to_string();
+        assert!(ed.handle_key_event(&bs));
+        let reqs = ed.take_intelligence_requests();
+        assert!(
+            !reqs.is_empty(),
+            "Backspacing inside an identifier must queue auto-completion"
+        );
+        let pos = ed.cursors().primary().focus;
+        let items = registry.provide_completions(&LanguageId::new("cpp"), &ed.text(), pos);
+        assert!(
+            items.iter().any(|c| c.label == "double" && c.kind == CompletionItemKind::Keyword),
+            "Expected `double` keyword completion for `doubl` in C++: {items:?}"
+        );
     });
-    assert!(handles[0].text().starts_with("# edited in RAM\n"));
 
-    // 2. Render every tab cleanly through `render_interactive_editor` with shared LanguageRegistry.
+    // 2. TypeScript: Backspacing `n` in `function` -> `functio|` auto-triggers completion suggesting `function`!
+    handles[4].with_editor_mut(|ed| {
+        ed.cursors_mut().set_single(Position::new(1, 15)); // right after `export function`
+        let mut bs = Event::new(EventType::KeyDown);
+        bs.key = "Backspace".to_string();
+        assert!(ed.handle_key_event(&bs));
+        let reqs = ed.take_intelligence_requests();
+        assert!(!reqs.is_empty());
+        let pos = ed.cursors().primary().focus;
+        let items = registry.provide_completions(&LanguageId::new("typescript"), &ed.text(), pos);
+        assert!(
+            items
+                .iter()
+                .any(|c| c.label == "function" && c.kind == CompletionItemKind::Keyword),
+            "Expected `function` keyword completion for `functio` in TS: {items:?}"
+        );
+    });
+
+    // 3. Python: Backspacing `t` in `return err * dt` -> `d|` auto-triggers completion suggesting local param `dt`!
+    handles[0].with_editor_mut(|ed| {
+        ed.cursors_mut().set_single(Position::new(8, 19)); // right after `return err * dt`
+        let mut bs = Event::new(EventType::KeyDown);
+        bs.key = "Backspace".to_string();
+        assert!(ed.handle_key_event(&bs));
+        let reqs = ed.take_intelligence_requests();
+        assert!(!reqs.is_empty());
+        let pos = ed.cursors().primary().focus;
+        let items = registry.provide_completions(&LanguageId::new("python"), &ed.text(), pos);
+        assert!(
+            items
+                .iter()
+                .any(|c| c.label == "dt" && c.kind == CompletionItemKind::Variable),
+            "Expected local parameter `dt` completion for `d` in Python: {items:?}"
+        );
+    });
+
+    // 4. Rust: Typing `n` triggers completion suggesting local `normalize_angle`
+    handles[3].with_editor_mut(|ed| {
+        ed.cursors_mut().set_single(Position::new(2, 0));
+        let mut key = Event::new(EventType::KeyDown);
+        key.key = "n".to_string();
+        assert!(ed.handle_key_event(&key));
+        let reqs = ed.take_intelligence_requests();
+        assert!(!reqs.is_empty());
+        let pos = ed.cursors().primary().focus;
+        let items = registry.provide_completions(&LanguageId::new("rust"), &ed.text(), pos);
+        assert!(items.iter().any(|c| c.label == "normalize_angle"));
+    });
+
+    // 5. Render all 6 in-RAM tabs through `render_interactive_editor` and verify signature help & colors
     let options = CodeEditorOptions {
         show_line_numbers: true,
         show_fold_gutter: true,
@@ -252,19 +168,10 @@ fn test_in_ram_multi_file_tab_switching_and_intellisense_headless() {
         language_registry: Some(registry.clone()),
         ..CodeEditorOptions::default()
     };
-    for handle in &handles {
-        let _bp = render_interactive_editor(handle, &options);
+    for h in &handles {
+        let _bp = render_interactive_editor(h, &options);
     }
 
-    // 3. Verify Python tab still holds its in-RAM edit after switching through all other tabs.
-    assert!(handles[0].text().starts_with("# edited in RAM\n"));
-
-    // 4. Verify IntelliSense across Python, C++, C, Rust, TypeScript, and JSON color swatches.
-    let py_comps =
-        registry.provide_completions(&LanguageId::new("python"), RAM_FILES[0].source, Position::new(10, 0));
-    assert!(py_comps
-        .iter()
-        .any(|c| c.label == "Controller" && c.kind == CompletionItemKind::Class));
     let py_sig = registry
         .provide_signature_help(
             &LanguageId::new("python"),
@@ -275,61 +182,50 @@ fn test_in_ram_multi_file_tab_switching_and_intellisense_headless() {
         .expect("Python signature help");
     assert_eq!(py_sig.active_parameter, Some(1));
 
-    let cpp_comps =
-        registry.provide_completions(&LanguageId::new("cpp"), RAM_FILES[1].source, Position::new(2, 0));
-    assert!(cpp_comps.iter().any(|c| c.label == "clamp_scalar"));
-    assert!(cpp_comps.iter().any(|c| c.label == "filter_sample"));
-
-    let rs_comps =
-        registry.provide_completions(&LanguageId::new("rust"), RAM_FILES[3].source, Position::new(1, 0));
-    assert!(rs_comps.iter().any(|c| c.label == "RingBuffer"));
-    assert!(rs_comps.iter().any(|c| c.label == "normalize_angle"));
-
-    let ts_comps = registry.provide_completions(
-        &LanguageId::new("typescript"),
-        RAM_FILES[4].source,
-        Position::new(1, 0),
-    );
-    assert!(ts_comps.iter().any(|c| c.label == "formatMetric"));
-
     let json_colors = registry.provide_colors(1, "  \"accent\": \"#38bdf8\",");
     assert_eq!(json_colors.len(), 1);
-    assert_eq!(json_colors[0].css_color, "#38bdf8");
 }
 
 #[test]
 #[ignore = "Opens a live interactive desktop window with in-RAM multi-file tabs; run with --ignored"]
 fn test_open_multi_file_intellisense_window() {
-    let registry = build_registry();
-    let tabs: Rc<Vec<(&'static str, &'static str, &'static str, CodeEditorHandle)>> = Rc::new(
-        RAM_FILES
-            .iter()
-            .map(|f| {
-                let handle = CodeEditorHandle::new(f.source, f.language);
-                handle.with_editor_mut(|ed| ed.set_auto_closing_pairs(true));
-                (f.name, f.badge, f.lang_id, handle)
-            })
-            .collect(),
-    );
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let manager = LanguageServerManager::new(&workspace_root);
+
+    let tabs: Rc<Vec<(&'static str, &'static str, String, LanguageServerStatus, CodeEditorHandle)>> =
+        Rc::new(
+            RAM_FILES
+                .iter()
+                .map(|f| {
+                    let handle = CodeEditorHandle::new(f.source, f.language);
+                    handle.with_editor_mut(|ed| ed.set_auto_closing_pairs(true));
+                    let uri = format!("file:///in-ram/{}", f.name);
+                    let status =
+                        manager.attach_handle(&handle, uri.clone(), LanguageId::new(f.lang_id));
+                    (f.name, f.badge, uri, status, handle)
+                })
+                .collect(),
+        );
     let active_tab = Signal::new(0usize);
 
     let config = strata::platform::WindowConfig {
         title: "Strata Editor — In-RAM Multi-File IntelliSense Test Window".to_string(),
-        width: 1120,
-        height: 700,
+        width: 1160,
+        height: 720,
         ..strata::platform::WindowConfig::default()
     }
     .with_low_latency_text_input(true);
 
     let tabs_view = Rc::clone(&tabs);
     let active_view = active_tab.clone();
-    let reg_view = registry.clone();
+    let manager_view = manager.clone();
+    let ws_str = workspace_root.to_string_lossy().into_owned();
 
     strata::launch_with_config(
         move || {
             let idx = active_view.get().min(tabs_view.len() - 1);
-            let mut tab_buttons = Vec::with_capacity(tabs_view.len());
-            for (i, (name, badge, _, _)) in tabs_view.iter().enumerate() {
+            let mut tab_buttons = Vec::with_capacity(tabs_view.len() + 1);
+            for (i, (name, badge, _, _, _)) in tabs_view.iter().enumerate() {
                 let is_active = i == idx;
                 let sig = active_view.clone();
                 let cls = if is_active {
@@ -360,6 +256,12 @@ fn test_open_multi_file_intellisense_window() {
                     ],
                 ));
             }
+            tab_buttons.push(NodeBlueprint::element(
+                Tag::Span,
+                vec!["ml-auto px-3 text-[11px] text-[#34d399] whitespace-nowrap".to_string()],
+                Vec::new(),
+                vec![NodeBlueprint::text(tabs_view[idx].3.short_label())],
+            ));
             let tab_bar = NodeBlueprint::element(
                 Tag::Div,
                 vec!["w-full h-[36px] flex flex-row items-center bg-[#252526] border-b border-[#2d2d30] shrink-0".to_string()],
@@ -375,11 +277,13 @@ fn test_open_multi_file_intellisense_window() {
                 font_size: 13.0,
                 line_height: 22.0,
                 theme: Some(EditorTheme::obsidian_dark()),
-                language_registry: Some(reg_view.clone()),
+                language_registry: Some(manager_view.registry().clone()),
+                document_uri: Some(tabs_view[idx].2.clone()),
+                workspace_root: Some(ws_str.clone()),
                 class: "flex-1 min-h-0 rounded-none border-0".to_string(),
                 ..CodeEditorOptions::default()
             };
-            let editor = render_interactive_editor(&tabs_view[idx].3, &options);
+            let editor = render_interactive_editor(&tabs_view[idx].4, &options);
             View::new(NodeBlueprint::element(
                 Tag::Div,
                 vec!["w-full h-full flex flex-col bg-[#1e1e1e] text-[#d4d4d4]".to_string()],

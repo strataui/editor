@@ -1,22 +1,23 @@
-//! Interactive multi-file in-RAM `strata-editor` workbench showcasing tab switching
-//! across Python (`.py`), C++ (`.cpp`), C (`.c`), Rust (`.rs`), TypeScript (`.ts`),
-//! and JSON (`.json`) with Tree-Sitter syntax highlighting and live IntelliSense
-//! (completions, hover, signature help, and diagnostics) — all 100% in RAM.
+//! Interactive multi-file in-RAM `strata-editor` workbench powered by the central
+//! [`LanguageServerManager`].
+//!
+//! - Switches instantaneously between 6 in-RAM tabs (`.py`, `.cpp`, `.c`, `.rs`, `.ts`, `.json`)
+//!   preserving edits, cursors, selections, undo history, and modified indicators in RAM.
+//! - Auto-detects installed external LSP servers (`basedpyright`/`pyright`/`pylsp`, `clangd`,
+//!   `rust-analyzer`, `typescript-language-server`) and shares one process per language family.
+//! - Seamlessly falls back to built-in pure-Rust IntelliSense (auto-suggest as you type,
+//!   hover, signature help, document symbols, color swatches) when a server binary is not installed.
 //!
 //! Run with:
 //! `cargo run -p strata-editor --example multi_file_intellisense`
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use strata::platform::WindowConfig;
 use strata::prelude::*;
 use strata_editor::{
-    register_builtin_syntax_languages, render_interactive_editor, CodeEditorHandle,
-    CodeEditorOptions, CompletionItem, CompletionItemKind, CompletionProvider, EditorTheme,
-    HexColorProvider, HoverInfo, HoverProvider, Language, LanguageId, LanguageRegistry,
-    ParameterInformation, Position, RequestContext, SignatureHelp, SignatureHelpProvider,
-    SignatureInformation,
+    render_interactive_editor, CodeEditorHandle, CodeEditorOptions, EditorTheme, Language,
+    LanguageId, LanguageServerManager, LanguageServerStatus, Position,
 };
 
 struct InRamFileSpec {
@@ -36,8 +37,8 @@ const IN_RAM_FILES: &[InRamFileSpec] = &[
         badge_color: "text-[#60a5fa]",
         language: Language::Python,
         language_id: "python",
-        initial_cursor: (16, 22),
-        content: r#"# In-RAM Python script — try Ctrl+Space, hover, or typing inside compute_velocity(...)
+        initial_cursor: (17, 22),
+        content: r#"# In-RAM Python script — start typing any identifier, '.', '(', or press Ctrl+Space
 import math
 
 MAX_SPEED = 42.0
@@ -69,8 +70,8 @@ for idx, label in enumerate(["start", "mid", "goal"]):
         badge_color: "text-[#c084fc]",
         language: Language::Cpp,
         language_id: "cpp",
-        initial_cursor: (12, 24),
-        content: r#"// In-RAM C++20 source — try Ctrl+Space or hover on Vec3 / clamp_scalar / std::vector
+        initial_cursor: (14, 24),
+        content: r#"// In-RAM C++20 source — start typing any identifier, '.', '::', '(', or Ctrl+Space
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -104,9 +105,9 @@ int main() {
         badge: "C",
         badge_color: "text-[#38bdf8]",
         language: Language::Cpp,
-        language_id: "cpp",
+        language_id: "c",
         initial_cursor: (10, 18),
-        content: r#"/* In-RAM C11 source — try Ctrl+Space or hover on filter_sample / printf */
+        content: r#"/* In-RAM C11 source — start typing any identifier, '(', or press Ctrl+Space */
 #include <stdint.h>
 #include <stdio.h>
 
@@ -134,7 +135,7 @@ int main(void) {
         language: Language::Rust,
         language_id: "rust",
         initial_cursor: (13, 20),
-        content: r#"// In-RAM Rust module — try Ctrl+Space or hover on RingBuffer / normalize_angle
+        content: r#"// In-RAM Rust module — start typing any identifier, '::', '(', or Ctrl+Space
 pub struct RingBuffer<const N: usize> {
     data: [f32; N],
     len: usize,
@@ -164,7 +165,7 @@ pub fn normalize_angle(deg: f32) -> f32 {
         language: Language::TypeScript,
         language_id: "typescript",
         initial_cursor: (9, 20),
-        content: r#"// In-RAM TypeScript module — try Ctrl+Space or hover on formatMetric / TelemetrySample
+        content: r#"// In-RAM TypeScript module — start typing any identifier, '.', '(', or Ctrl+Space
 export interface TelemetrySample {
     id: string;
     latencyMs: number;
@@ -201,299 +202,21 @@ console.log(formatMetric(demo, 2));
     },
 ];
 
-// ---------------------------------------------------------------------------
-// Lightweight in-RAM fallback IntelliSense for Rust, C/C++, and TypeScript
-// (Python uses the built-in `LanguageRegistry::register_python_fallback()`)
-// ---------------------------------------------------------------------------
-
-struct StaticSymbol {
-    name: &'static str,
-    kind: CompletionItemKind,
-    signature: &'static str,
-    params: &'static [&'static str],
-    doc: &'static str,
-}
-
-struct SimpleLangProvider {
-    lang_id: &'static str,
-    triggers: &'static [&'static str],
-    symbols: &'static [StaticSymbol],
-}
-
-impl SimpleLangProvider {
-    fn identifier_prefix(text: &str, pos: Position) -> String {
-        let Some(line) = text.split('\n').nth(pos.line) else {
-            return String::new();
-        };
-        let chars: Vec<char> = line.chars().collect();
-        let end = pos.col.min(chars.len());
-        let mut start = end;
-        while start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
-            start -= 1;
-        }
-        chars[start..end].iter().collect()
-    }
-
-    fn identifier_at(text: &str, pos: Position) -> Option<String> {
-        let line = text.split('\n').nth(pos.line)?;
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() {
-            return None;
-        }
-        let mut idx = pos.col.min(chars.len());
-        if idx == chars.len() || !(chars[idx].is_ascii_alphanumeric() || chars[idx] == '_') {
-            if idx > 0 && (chars[idx - 1].is_ascii_alphanumeric() || chars[idx - 1] == '_') {
-                idx -= 1;
-            } else {
-                return None;
-            }
-        }
-        let mut start = idx;
-        while start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
-            start -= 1;
-        }
-        let mut end = idx + 1;
-        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
-            end += 1;
-        }
-        Some(chars[start..end].iter().collect())
-    }
-}
-
-impl CompletionProvider for SimpleLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn trigger_sequences(&self) -> &'static [&'static str] {
-        self.triggers
-    }
-
-    fn provide_completions(&self, text: &str, pos: Position) -> Vec<CompletionItem> {
-        let prefix = Self::identifier_prefix(text, pos).to_ascii_lowercase();
-        self.symbols
-            .iter()
-            .filter(|s| prefix.is_empty() || s.name.to_ascii_lowercase().starts_with(&prefix))
-            .enumerate()
-            .map(|(idx, s)| CompletionItem {
-                label: s.name.to_string(),
-                insert_text: s.name.to_string(),
-                kind: s.kind,
-                detail: Some(s.signature.to_string()),
-                documentation: Some(s.doc.to_string()),
-                sort_priority: idx as u32,
-            })
-            .collect()
-    }
-}
-
-impl HoverProvider for SimpleLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn provide_hover(&self, text: &str, pos: Position) -> Option<HoverInfo> {
-        let word = Self::identifier_at(text, pos)?;
-        let sym = self.symbols.iter().find(|s| s.name == word)?;
-        Some(HoverInfo {
-            title: sym.name.to_string(),
-            markdown: format!("```{}\n{}\n```\n\n{}", self.lang_id, sym.signature, sym.doc),
-            range: None,
-        })
-    }
-}
-
-impl SignatureHelpProvider for SimpleLangProvider {
-    fn language_id(&self) -> LanguageId {
-        LanguageId::new(self.lang_id)
-    }
-
-    fn provide_signature_help(
-        &self,
-        text: &str,
-        pos: Position,
-        _ctx: &RequestContext,
-    ) -> Option<SignatureHelp> {
-        let line = text.split('\n').nth(pos.line)?;
-        let prefix: String = line.chars().take(pos.col).collect();
-        let open = prefix.rfind('(')?;
-        let before = prefix[..open].trim_end();
-        let callee_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |i| i + 1);
-        let callee = &before[callee_start..];
-        let commas = prefix[open + 1..].chars().filter(|&c| c == ',').count();
-        let sym = self.symbols.iter().find(|s| s.name == callee)?;
-        let active = if sym.params.is_empty() {
-            None
-        } else {
-            Some(commas.min(sym.params.len() - 1))
-        };
-        Some(SignatureHelp {
-            signatures: vec![SignatureInformation {
-                label: sym.signature.to_string(),
-                documentation: Some(sym.doc.to_string()),
-                parameters: sym
-                    .params
-                    .iter()
-                    .map(|p| ParameterInformation {
-                        label: (*p).to_string(),
-                        documentation: None,
-                    })
-                    .collect(),
-                active_parameter: active,
-            }],
-            active_signature: 0,
-            active_parameter: active,
-        })
-    }
-}
-
-const CPP_SYMBOLS: &[StaticSymbol] = &[
-    StaticSymbol {
-        name: "Vec3",
-        kind: CompletionItemKind::Struct,
-        signature: "struct Vec3 { double x, y, z; }",
-        params: &[],
-        doc: "3D double-precision vector with Euclidean `norm()`.",
-    },
-    StaticSymbol {
-        name: "clamp_scalar",
-        kind: CompletionItemKind::Function,
-        signature: "double clamp_scalar(double value, double lo, double hi)",
-        params: &["double value", "double lo", "double hi"],
-        doc: "Clamps `value` to the closed interval `[lo, hi]`.",
-    },
-    StaticSymbol {
-        name: "filter_sample",
-        kind: CompletionItemKind::Function,
-        signature: "float filter_sample(float prev, float raw, float alpha)",
-        params: &["float prev", "float raw", "float alpha"],
-        doc: "First-order exponential moving average filter.",
-    },
-    StaticSymbol {
-        name: "SensorFrame",
-        kind: CompletionItemKind::Struct,
-        signature: "typedef struct { uint32_t timestamp_ms; float reading; } SensorFrame",
-        params: &[],
-        doc: "Timestamped scalar sensor measurement.",
-    },
-    StaticSymbol {
-        name: "printf",
-        kind: CompletionItemKind::Function,
-        signature: "int printf(const char *fmt, ...)",
-        params: &["const char *fmt", "..."],
-        doc: "Writes formatted output to `stdout`.",
-    },
-    StaticSymbol {
-        name: "vector",
-        kind: CompletionItemKind::Class,
-        signature: "template <class T> class std::vector",
-        params: &[],
-        doc: "Contiguous growable sequence container from `<vector>`.",
-    },
-];
-
-const RUST_SYMBOLS: &[StaticSymbol] = &[
-    StaticSymbol {
-        name: "RingBuffer",
-        kind: CompletionItemKind::Struct,
-        signature: "pub struct RingBuffer<const N: usize>",
-        params: &[],
-        doc: "Fixed-capacity stack-allocated ring buffer.",
-    },
-    StaticSymbol {
-        name: "normalize_angle",
-        kind: CompletionItemKind::Function,
-        signature: "pub fn normalize_angle(deg: f32) -> f32",
-        params: &["deg: f32"],
-        doc: "Normalizes an angle in degrees into `[0.0, 360.0)`.",
-    },
-    StaticSymbol {
-        name: "push",
-        kind: CompletionItemKind::Method,
-        signature: "pub fn push(&mut self, value: f32)",
-        params: &["&mut self", "value: f32"],
-        doc: "Appends a sample to the ring buffer, overwriting the oldest slot when full.",
-    },
-    StaticSymbol {
-        name: "Vec",
-        kind: CompletionItemKind::Struct,
-        signature: "pub struct Vec<T>",
-        params: &[],
-        doc: "A contiguous growable array type.",
-    },
-    StaticSymbol {
-        name: "Option",
-        kind: CompletionItemKind::Enum,
-        signature: "pub enum Option<T> { None, Some(T) }",
-        params: &[],
-        doc: "Optional value representation.",
-    },
-];
-
-const TS_SYMBOLS: &[StaticSymbol] = &[
-    StaticSymbol {
-        name: "TelemetrySample",
-        kind: CompletionItemKind::Interface,
-        signature: "interface TelemetrySample { id: string; latencyMs: number; healthy: boolean }",
-        params: &[],
-        doc: "Structured latency/health telemetry sample.",
-    },
-    StaticSymbol {
-        name: "formatMetric",
-        kind: CompletionItemKind::Function,
-        signature: "function formatMetric(sample: TelemetrySample, precision?: number): string",
-        params: &["sample: TelemetrySample", "precision?: number"],
-        doc: "Formats a telemetry sample into a single-line status string.",
-    },
-    StaticSymbol {
-        name: "console",
-        kind: CompletionItemKind::Module,
-        signature: "declare var console: Console",
-        params: &[],
-        doc: "Standard runtime logging console.",
-    },
-];
-
-fn build_intellisense_registry() -> LanguageRegistry {
-    let registry = LanguageRegistry::new();
-    register_builtin_syntax_languages(&registry);
-    registry.register_python_fallback();
-    registry.register_color_provider(Arc::new(HexColorProvider));
-
-    for (lang_id, triggers, symbols) in [
-        ("cpp", &[".", "->", "::"] as &[&str], CPP_SYMBOLS),
-        ("rust", &[".", "::"], RUST_SYMBOLS),
-        ("typescript", &["."], TS_SYMBOLS),
-    ] {
-        let provider = Arc::new(SimpleLangProvider {
-            lang_id,
-            triggers,
-            symbols,
-        });
-        registry.register_completion_provider(Arc::clone(&provider) as Arc<dyn CompletionProvider>);
-        registry.register_hover_provider(Arc::clone(&provider) as Arc<dyn HoverProvider>);
-        registry
-            .register_signature_help_provider(Arc::clone(&provider) as Arc<dyn SignatureHelpProvider>);
-    }
-
-    registry
-}
-
 struct InRamTab {
     filename: &'static str,
     badge: &'static str,
     badge_color: &'static str,
-    language_id: &'static str,
+    uri: String,
+    status: LanguageServerStatus,
     initial_rev: u64,
     handle: CodeEditorHandle,
 }
 
 fn main() -> Result<(), String> {
-    let registry = build_intellisense_registry();
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let lsp_manager = LanguageServerManager::new(&workspace_root);
 
-    // Create all file buffers 100% in RAM (no disk files created).
+    // Create all 6 file buffers 100% in RAM and attach each through the central LanguageServerManager.
     let tabs: Rc<Vec<InRamTab>> = Rc::new(
         IN_RAM_FILES
             .iter()
@@ -504,12 +227,16 @@ fn main() -> Result<(), String> {
                     ed.cursors_mut()
                         .set_single(Position::new(spec.initial_cursor.0, spec.initial_cursor.1));
                 });
+                let uri = format!("file:///in-ram/{}", spec.filename);
+                let status =
+                    lsp_manager.attach_handle(&handle, uri.clone(), LanguageId::new(spec.language_id));
                 let initial_rev = handle.edit_revision();
                 InRamTab {
                     filename: spec.filename,
                     badge: spec.badge,
                     badge_color: spec.badge_color,
-                    language_id: spec.language_id,
+                    uri,
+                    status,
                     initial_rev,
                     handle,
                 }
@@ -521,7 +248,7 @@ fn main() -> Result<(), String> {
 
     let config = WindowConfig {
         title: "Strata Editor — Multi-File In-RAM IntelliSense Workbench".to_string(),
-        width: 1160,
+        width: 1180,
         height: 740,
         ..WindowConfig::default()
     }
@@ -529,14 +256,14 @@ fn main() -> Result<(), String> {
 
     let tabs_for_view = Rc::clone(&tabs);
     let active_for_view = active_tab.clone();
-    let registry_for_view = registry.clone();
+    let manager_for_view = lsp_manager.clone();
+    let ws_root_str = workspace_root.to_string_lossy().into_owned();
 
     strata::launch_with_config(
         move || {
             let current_idx = active_for_view.get().min(tabs_for_view.len() - 1);
             let current_tab = &tabs_for_view[current_idx];
 
-            // Build top tab bar for instant in-RAM file switching
             let mut tab_nodes: Vec<NodeBlueprint> = Vec::with_capacity(tabs_for_view.len());
             for (idx, tab) in tabs_for_view.iter().enumerate() {
                 let is_active = idx == current_idx;
@@ -588,6 +315,12 @@ fn main() -> Result<(), String> {
                 ));
             }
 
+            let status_color = if current_tab.status.is_lsp_connected() {
+                "text-[#34d399]"
+            } else {
+                "text-[#38bdf8]"
+            };
+
             let hint_bar = NodeBlueprint::element(
                 Tag::Div,
                 vec![
@@ -598,19 +331,16 @@ fn main() -> Result<(), String> {
                 vec![
                     NodeBlueprint::element(
                         Tag::Span,
-                        vec!["text-[#64748b]".to_string()],
+                        vec![format!("font-medium {status_color}")],
                         Vec::new(),
-                        vec![NodeBlueprint::text(format!(
-                            "RAM · {}",
-                            current_tab.language_id
-                        ))],
+                        vec![NodeBlueprint::text(current_tab.status.short_label())],
                     ),
                     NodeBlueprint::element(
                         Tag::Span,
                         Vec::new(),
                         Vec::new(),
                         vec![NodeBlueprint::text(
-                            "Ctrl+Space: Complete · Ctrl+Shift+Space: Signature · Ctrl+F: Find",
+                            "Auto-Complete · Ctrl+Space · Ctrl+Shift+Space · Ctrl+F",
                         )],
                     ),
                 ],
@@ -640,7 +370,9 @@ fn main() -> Result<(), String> {
                 line_height: 22.0,
                 viewport_height: None,
                 theme: Some(EditorTheme::obsidian_dark()),
-                language_registry: Some(registry_for_view.clone()),
+                language_registry: Some(manager_for_view.registry().clone()),
+                document_uri: Some(current_tab.uri.clone()),
+                workspace_root: Some(ws_root_str.clone()),
                 class: "flex-1 min-h-0 rounded-none border-0".to_string(),
                 ..CodeEditorOptions::default()
             };
