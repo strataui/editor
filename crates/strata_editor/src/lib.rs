@@ -82,10 +82,11 @@ pub use lsp::{
 };
 #[cfg(feature = "builtin-lsp")]
 pub use lsp::{
-    file_uri_to_path, path_to_file_uri, strip_lsp_snippet, CustomServerFactory,
-    LanguageServerManager, LanguageServerStatus, LspClient, LspClientConfig, LspClientState,
-    LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter, LspRequestKind,
-    LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary, TextDocumentSyncKind,
+    default_app_data_dir, file_uri_to_path, path_to_file_uri, strip_lsp_snippet,
+    CustomServerFactory, LanguageServerManager, LanguageServerStatus, LspClient, LspClientConfig,
+    LspClientState, LspCompletionItem, LspEvent, LspInstallProgress, LspInstallProgressCallback,
+    LspInstaller, LspIoTransport, LspLanguageAdapter, LspRequestKind, LspWakeupCallback,
+    ManagedLspServer, PositionEncoding, ServerCapabilitiesSummary, TextDocumentSyncKind,
 };
 pub use markdown::{from_markdown, to_markdown};
 pub use minimap::{
@@ -160,10 +161,12 @@ pub mod prelude {
     };
     #[cfg(feature = "builtin-lsp")]
     pub use crate::lsp::{
-        file_uri_to_path, path_to_file_uri, strip_lsp_snippet, CustomServerFactory,
-        LanguageServerManager, LanguageServerStatus, LspClient, LspClientConfig, LspClientState,
-        LspCompletionItem, LspEvent, LspIoTransport, LspLanguageAdapter, LspRequestKind,
-        LspWakeupCallback, PositionEncoding, ServerCapabilitiesSummary, TextDocumentSyncKind,
+        default_app_data_dir, file_uri_to_path, path_to_file_uri, strip_lsp_snippet,
+        CustomServerFactory, LanguageServerManager, LanguageServerStatus, LspClient,
+        LspClientConfig, LspClientState, LspCompletionItem, LspEvent, LspInstallProgress,
+        LspInstallProgressCallback, LspInstaller, LspIoTransport, LspLanguageAdapter,
+        LspRequestKind, LspWakeupCallback, ManagedLspServer, PositionEncoding,
+        ServerCapabilitiesSummary, TextDocumentSyncKind,
     };
     pub use crate::markdown::{from_markdown, to_markdown};
     pub use crate::minimap::{

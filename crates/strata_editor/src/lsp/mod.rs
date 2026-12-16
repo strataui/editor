@@ -5,6 +5,7 @@
 #[cfg(feature = "builtin-lsp-cpp")]
 pub mod clangd;
 pub mod client;
+pub mod installer;
 pub mod manager;
 pub mod protocol;
 #[cfg(feature = "builtin-lsp-python")]
@@ -20,6 +21,10 @@ pub use clangd::{register_clangd_extension, ClangdConfig, CLANGD_TRIGGER_SEQUENC
 pub use client::{
     LspClient, LspClientConfig, LspClientState, LspEvent, LspLanguageAdapter, LspRequestKind,
     LspWakeupCallback,
+};
+pub use installer::{
+    default_app_data_dir, LspInstallProgress, LspInstallProgressCallback, LspInstaller,
+    ManagedLspServer,
 };
 pub use manager::{CustomServerFactory, LanguageServerManager, LanguageServerStatus};
 pub use protocol::{

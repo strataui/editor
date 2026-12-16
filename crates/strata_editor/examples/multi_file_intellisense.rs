@@ -214,7 +214,8 @@ struct InRamTab {
 
 fn main() -> Result<(), String> {
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let lsp_manager = LanguageServerManager::new(&workspace_root);
+    let lsp_manager =
+        LanguageServerManager::for_app(&workspace_root, "strata-editor").with_auto_install(true);
 
     // Create all 6 file buffers 100% in RAM and attach each through the central LanguageServerManager.
     let tabs: Rc<Vec<InRamTab>> = Rc::new(

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::language::{HexColorProvider, LanguageId, LanguageRegistry};
 use crate::lsp::client::{LspClient, LspClientConfig, LspLanguageAdapter, LspWakeupCallback};
+use crate::lsp::installer::{LspInstallProgress, LspInstaller, ManagedLspServer};
 use crate::widget::CodeEditorHandle;
 
 /// Live connection status for a language managed by [`LanguageServerManager`].
@@ -18,7 +19,10 @@ use crate::widget::CodeEditorHandle;
 pub enum LanguageServerStatus {
     /// Active external LSP process connected and shared across open tabs.
     Connected { binary: String },
-    /// External LSP binary was not found on `PATH`; built-in pure-Rust IntelliSense is active.
+    /// External LSP binary is currently being downloaded/installed into app-data;
+    /// built-in pure-Rust IntelliSense remains active in the meantime.
+    Installing { server: String, stage: String },
+    /// External LSP binary was not found on `PATH` or in app-data; built-in pure-Rust IntelliSense is active.
     FallbackOnly { expected_binary: String },
     /// Spawning the external LSP binary failed; built-in pure-Rust IntelliSense is active.
     Failed { binary: String, error: String },
@@ -30,7 +34,14 @@ impl LanguageServerStatus {
     /// Concise status badge suitable for an IDE status bar.
     pub fn short_label(&self) -> String {
         match self {
-            Self::Connected { binary } => format!("LSP: {binary}"),
+            Self::Connected { binary } => {
+                let short = std::path::Path::new(binary)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(binary);
+                format!("LSP: {short}")
+            }
+            Self::Installing { server, .. } => format!("Installing {server}..."),
             Self::FallbackOnly { .. } | Self::Failed { .. } | Self::BuiltinOnly => {
                 "IntelliSense: Built-in".to_string()
             }
@@ -55,6 +66,8 @@ struct ManagerInner {
     workspace_root: PathBuf,
     on_wakeup: Option<LspWakeupCallback>,
     auto_spawn_lsp: bool,
+    auto_install: bool,
+    installer: Option<LspInstaller>,
     slots: HashMap<String, ManagedSlot>,
     custom_factories: HashMap<String, (CustomServerFactory, &'static [&'static str])>,
     #[cfg(feature = "builtin-lsp-python")]
@@ -106,6 +119,8 @@ impl LanguageServerManager {
                 workspace_root: workspace_root.into(),
                 on_wakeup: None,
                 auto_spawn_lsp: true,
+                auto_install: false,
+                installer: None,
                 slots: HashMap::new(),
                 custom_factories: HashMap::new(),
                 #[cfg(feature = "builtin-lsp-python")]
@@ -119,6 +134,119 @@ impl LanguageServerManager {
             })),
             registry,
         }
+    }
+
+    /// Creates a new central manager targeting `workspace_root` and storing managed LSP
+    /// binaries in the OS-standard app-data directory for `app_name` (e.g. `~/.local/share/slate/lsp`).
+    pub fn for_app(workspace_root: impl Into<PathBuf>, app_name: &str) -> Self {
+        Self::new(workspace_root).with_installer(LspInstaller::for_app(app_name))
+    }
+
+    /// Configures an explicit application data directory where managed LSP binaries are stored
+    /// (`<app_data_dir>/lsp/`).
+    pub fn with_app_data_dir(self, app_data_dir: impl Into<PathBuf>) -> Self {
+        self.with_installer(LspInstaller::new(app_data_dir))
+    }
+
+    /// Attaches a custom [`LspInstaller`] for resolving and downloading managed LSP binaries.
+    pub fn with_installer(self, installer: LspInstaller) -> Self {
+        self.inner.lock().unwrap().installer = Some(installer);
+        self
+    }
+
+    /// Enables or disables automatic background installation of missing language servers into
+    /// the configured app-data directory when [`Self::ensure_server`] / [`Self::attach_handle`]
+    /// is called (default: `false`).
+    pub fn with_auto_install(self, enabled: bool) -> Self {
+        self.inner.lock().unwrap().auto_install = enabled;
+        self
+    }
+
+    /// Returns a clone of the configured [`LspInstaller`], if any.
+    pub fn installer(&self) -> Option<LspInstaller> {
+        self.inner.lock().unwrap().installer.clone()
+    }
+
+    /// Triggers a non-blocking background download & install of `server` into the configured
+    /// app-data directory. Returns `true` if an installation was started.
+    pub fn install_server_async(&self, server: ManagedLspServer) -> bool {
+        let (installer, on_wakeup) = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(inst) = guard.installer.clone() else {
+                return false;
+            };
+            let family = Self::family_key(server.subdir_name()).to_string();
+            if matches!(
+                guard.slots.get(&family).map(|s| &s.status),
+                Some(LanguageServerStatus::Installing { .. } | LanguageServerStatus::Connected { .. })
+            ) {
+                return false;
+            }
+            guard.slots.insert(
+                family,
+                ManagedSlot {
+                    client: None,
+                    status: LanguageServerStatus::Installing {
+                        server: server.display_name().to_string(),
+                        stage: "Preparing download...".to_string(),
+                    },
+                },
+            );
+            (inst, guard.on_wakeup.clone())
+        };
+
+        let family = Self::family_key(server.subdir_name()).to_string();
+        let inner_prog = Arc::clone(&self.inner);
+        let wake_prog = on_wakeup.clone();
+        let fam_prog = family.clone();
+        let progress_cb = Arc::new(move |prog: LspInstallProgress| {
+            if let Ok(mut guard) = inner_prog.lock() {
+                guard.slots.insert(
+                    fam_prog.clone(),
+                    ManagedSlot {
+                        client: None,
+                        status: LanguageServerStatus::Installing {
+                            server: prog.server.display_name().to_string(),
+                            stage: prog.stage,
+                        },
+                    },
+                );
+            }
+            if let Some(ref w) = wake_prog {
+                w();
+            }
+        });
+
+        let inner_done = Arc::clone(&self.inner);
+        let wake_done = on_wakeup;
+        let fam_done = family;
+        installer.install_async(server, Some(progress_cb), move |res| {
+            if let Ok(mut guard) = inner_done.lock() {
+                match res {
+                    Ok(_bin_path) => {
+                        // Remove placeholder slot so the next `ensure_server`/`attach_handle`
+                        // spawns the freshly installed binary from app-data.
+                        guard.slots.remove(&fam_done);
+                    }
+                    Err(error) => {
+                        guard.slots.insert(
+                            fam_done,
+                            ManagedSlot {
+                                client: None,
+                                status: LanguageServerStatus::Failed {
+                                    binary: server.display_name().to_string(),
+                                    error,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(ref w) = wake_done {
+                w();
+            }
+        });
+        true
     }
 
     /// Configures a wakeup callback fired whenever any managed LSP receives asynchronous events.
@@ -303,13 +431,29 @@ impl LanguageServerManager {
         &self,
         family: &str,
     ) -> (Option<Arc<LspClient>>, LanguageServerStatus, &'static [&'static str]) {
-        let (workspace_root, on_wakeup, custom) = {
+        #[allow(unused_variables)]
+        let (workspace_root, on_wakeup, custom, installer, auto_install) = {
             let guard = self.inner.lock().unwrap();
             (
                 guard.workspace_root.clone(),
                 guard.on_wakeup.clone(),
                 guard.custom_factories.get(family).cloned(),
+                guard.installer.clone(),
+                guard.auto_install,
             )
+        };
+
+        #[allow(unused_variables)]
+        let resolve_bin = |server: ManagedLspServer, configured: &str| -> Option<String> {
+            if let Some(ref inst) = installer {
+                if let Some(managed) = inst.find_managed_binary(server) {
+                    return Some(managed.to_string_lossy().into_owned());
+                }
+            }
+            if binary_exists_on_path(configured) {
+                return Some(configured.to_string());
+            }
+            None
         };
 
         if let Some((factory, triggers)) = custom {
@@ -345,7 +489,20 @@ impl LanguageServerManager {
                 if cfg.on_wakeup.is_none() {
                     cfg.on_wakeup = on_wakeup;
                 }
-                if !binary_exists_on_path(&cfg.binary_path) {
+                if let Some(resolved) = resolve_bin(ManagedLspServer::Python, &cfg.binary_path) {
+                    cfg.binary_path = resolved;
+                } else {
+                    if auto_install && installer.is_some() {
+                        self.install_server_async(ManagedLspServer::Python);
+                        return (
+                            None,
+                            LanguageServerStatus::Installing {
+                                server: ManagedLspServer::Python.display_name().to_string(),
+                                stage: "Downloading...".to_string(),
+                            },
+                            crate::lsp::PYTHON_TRIGGER_SEQUENCES,
+                        );
+                    }
                     return (
                         None,
                         LanguageServerStatus::FallbackOnly {
@@ -384,7 +541,20 @@ impl LanguageServerManager {
                 if cfg.on_wakeup.is_none() {
                     cfg.on_wakeup = on_wakeup;
                 }
-                if !binary_exists_on_path(&cfg.binary_path) {
+                if let Some(resolved) = resolve_bin(ManagedLspServer::Cpp, &cfg.binary_path) {
+                    cfg.binary_path = resolved;
+                } else {
+                    if auto_install && installer.is_some() {
+                        self.install_server_async(ManagedLspServer::Cpp);
+                        return (
+                            None,
+                            LanguageServerStatus::Installing {
+                                server: ManagedLspServer::Cpp.display_name().to_string(),
+                                stage: "Downloading...".to_string(),
+                            },
+                            crate::lsp::CLANGD_TRIGGER_SEQUENCES,
+                        );
+                    }
                     return (
                         None,
                         LanguageServerStatus::FallbackOnly {
@@ -423,7 +593,20 @@ impl LanguageServerManager {
                 if cfg.on_wakeup.is_none() {
                     cfg.on_wakeup = on_wakeup;
                 }
-                if !binary_exists_on_path(&cfg.binary_path) {
+                if let Some(resolved) = resolve_bin(ManagedLspServer::Rust, &cfg.binary_path) {
+                    cfg.binary_path = resolved;
+                } else {
+                    if auto_install && installer.is_some() {
+                        self.install_server_async(ManagedLspServer::Rust);
+                        return (
+                            None,
+                            LanguageServerStatus::Installing {
+                                server: ManagedLspServer::Rust.display_name().to_string(),
+                                stage: "Downloading...".to_string(),
+                            },
+                            crate::lsp::RUST_ANALYZER_TRIGGER_SEQUENCES,
+                        );
+                    }
                     return (
                         None,
                         LanguageServerStatus::FallbackOnly {
@@ -462,7 +645,21 @@ impl LanguageServerManager {
                 if cfg.on_wakeup.is_none() {
                     cfg.on_wakeup = on_wakeup;
                 }
-                if !binary_exists_on_path(&cfg.binary_path) {
+                if let Some(resolved) = resolve_bin(ManagedLspServer::TypeScript, &cfg.binary_path)
+                {
+                    cfg.binary_path = resolved;
+                } else {
+                    if auto_install && installer.is_some() {
+                        self.install_server_async(ManagedLspServer::TypeScript);
+                        return (
+                            None,
+                            LanguageServerStatus::Installing {
+                                server: ManagedLspServer::TypeScript.display_name().to_string(),
+                                stage: "Downloading...".to_string(),
+                            },
+                            crate::lsp::TYPESCRIPT_TRIGGER_SEQUENCES,
+                        );
+                    }
                     return (
                         None,
                         LanguageServerStatus::FallbackOnly {
