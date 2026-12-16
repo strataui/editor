@@ -2,6 +2,7 @@
 //! multi-line incremental grammar state machines for 10 languages, bracket pair matching,
 //! structural code folding, and syntax diagnostic extraction.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -573,7 +574,7 @@ pub struct SyntaxHighlighter {
     /// Multi-line lexer state entering line `i` (length == `line_count`).
     line_entry_states: Vec<LineLexState>,
     /// Cached syntax tokens per line for O(1) 120 FPS viewport rendering.
-    line_token_cache: Vec<Option<Vec<SyntaxToken>>>,
+    line_token_cache: RefCell<Vec<Option<Vec<SyntaxToken>>>>,
     /// Count of incremental `tree.edit(&InputEdit)` + reparse cycles executed.
     incremental_edit_count: u64,
     /// Last changed line ranges reported by Tree-Sitter or incremental state propagation.
@@ -586,7 +587,7 @@ impl std::fmt::Debug for SyntaxHighlighter {
             .field("has_parser", &self.parser.is_some())
             .field("has_tree", &self.tree.is_some())
             .field("language", &self.language)
-            .field("cached_lines", &self.line_token_cache.len())
+            .field("cached_lines", &self.line_token_cache.borrow().len())
             .field("incremental_edit_count", &self.incremental_edit_count)
             .finish()
     }
@@ -600,7 +601,7 @@ impl Clone for SyntaxHighlighter {
         }
         cloned.tree = self.tree.clone();
         cloned.line_entry_states = self.line_entry_states.clone();
-        cloned.line_token_cache = self.line_token_cache.clone();
+        cloned.line_token_cache = RefCell::new(self.line_token_cache.borrow().clone());
         cloned.incremental_edit_count = self.incremental_edit_count;
         cloned.last_changed_lines = self.last_changed_lines.clone();
         cloned
@@ -626,7 +627,7 @@ impl SyntaxHighlighter {
             tree: None,
             language: lang,
             line_entry_states: Vec::new(),
-            line_token_cache: Vec::new(),
+            line_token_cache: RefCell::new(Vec::new()),
             incremental_edit_count: 0,
             last_changed_lines: Vec::new(),
         }
@@ -640,7 +641,7 @@ impl SyntaxHighlighter {
             self.parser = Some(parser);
             self.custom_ts_language = Some(ts_lang);
             self.tree = None;
-            self.line_token_cache.clear();
+            self.line_token_cache.borrow_mut().clear();
             true
         } else {
             false
@@ -654,7 +655,7 @@ impl SyntaxHighlighter {
             self.parser = create_parser_for_lang(lang);
             self.tree = None;
             self.line_entry_states.clear();
-            self.line_token_cache.clear();
+            self.line_token_cache.borrow_mut().clear();
             self.last_changed_lines.clear();
         }
     }
@@ -722,8 +723,11 @@ impl SyntaxHighlighter {
         let n = buffer.line_count();
         self.line_entry_states.clear();
         self.line_entry_states.reserve(n);
-        self.line_token_cache.clear();
-        self.line_token_cache.resize(n, None);
+        {
+            let mut cache = self.line_token_cache.borrow_mut();
+            cache.clear();
+            cache.resize(n, None);
+        }
 
         let mut cur_state = LineLexState::Normal;
         for row in 0..n {
@@ -754,13 +758,18 @@ impl SyntaxHighlighter {
         let old_end_row = edit.old_end_position.row;
         let new_end_row = edit.new_end_position.row;
 
+        let mut cache = self.line_token_cache.borrow_mut();
         if old_end_row > new_end_row {
             let remove_count = old_end_row - new_end_row;
             let del_start = (new_end_row + 1).min(self.line_entry_states.len());
             let del_end = (del_start + remove_count).min(self.line_entry_states.len());
             if del_start < del_end {
                 self.line_entry_states.drain(del_start..del_end);
-                self.line_token_cache.drain(del_start..del_end);
+                let c_end = del_end.min(cache.len());
+                let c_start = del_start.min(c_end);
+                if c_start < c_end {
+                    cache.drain(c_start..c_end);
+                }
             }
         } else if new_end_row > old_end_row {
             let insert_count = new_end_row - old_end_row;
@@ -772,14 +781,14 @@ impl SyntaxHighlighter {
                 .unwrap_or_default();
             self.line_entry_states
                 .splice(ins_at..ins_at, std::iter::repeat_n(fill_state, insert_count));
-            self.line_token_cache
-                .splice(ins_at..ins_at, std::iter::repeat_n(None, insert_count));
+            let c_ins = ins_at.min(cache.len());
+            cache.splice(c_ins..c_ins, std::iter::repeat_n(None, insert_count));
         }
 
         // Invalidate token cache across the directly edited line span.
-        let inv_start = start_row.min(self.line_token_cache.len());
-        let inv_end = (new_end_row + 1).min(self.line_token_cache.len());
-        for slot in &mut self.line_token_cache[inv_start..inv_end] {
+        let inv_start = start_row.min(cache.len());
+        let inv_end = (new_end_row + 1).min(cache.len());
+        for slot in &mut cache[inv_start..inv_end] {
             *slot = None;
         }
     }
@@ -827,7 +836,7 @@ impl SyntaxHighlighter {
 
         if self.line_entry_states.len() != total_lines {
             self.line_entry_states.resize(total_lines, LineLexState::Normal);
-            self.line_token_cache.resize(total_lines, None);
+            self.line_token_cache.borrow_mut().resize(total_lines, None);
         }
 
         let prop_end = self.propagate_states_from(dirty_start_row, dirty_end_row, buffer);
@@ -838,11 +847,14 @@ impl SyntaxHighlighter {
         }
 
         // Invalidate token cache for every changed range.
-        for r in &changed_ranges {
-            let s = r.start.min(self.line_token_cache.len());
-            let e = r.end.min(self.line_token_cache.len());
-            for slot in &mut self.line_token_cache[s..e] {
-                *slot = None;
+        {
+            let mut cache = self.line_token_cache.borrow_mut();
+            for r in &changed_ranges {
+                let s = r.start.min(cache.len());
+                let e = r.end.min(cache.len());
+                for slot in &mut cache[s..e] {
+                    *slot = None;
+                }
             }
         }
 
@@ -876,7 +888,7 @@ impl SyntaxHighlighter {
         let total = buffer.line_count();
         if total == 0 {
             self.line_entry_states.clear();
-            self.line_token_cache.clear();
+            self.line_token_cache.borrow_mut().clear();
             return 0;
         }
         if self.line_entry_states.len() != total {
@@ -888,9 +900,12 @@ impl SyntaxHighlighter {
         let mut cur_state = self.line_entry_states[row].clone();
         let stop_floor = min_end_row.min(total);
 
+        let mut cache = self.line_token_cache.borrow_mut();
         while row < total {
             self.line_entry_states[row] = cur_state.clone();
-            self.line_token_cache[row] = None;
+            if row < cache.len() {
+                cache[row] = None;
+            }
             let next_state = if let Some(line) = buffer.line(row) {
                 Self::scan_line_with_state(line, self.language, &cur_state).1
             } else {
@@ -913,15 +928,25 @@ impl SyntaxHighlighter {
         if line_idx >= total {
             return &[];
         }
-        if self.line_token_cache.len() != total {
+        if self.line_token_cache.get_mut().len() != total {
             self.rebuild_line_states(buffer);
         }
-        if self.line_token_cache[line_idx].is_none() {
+        if self.line_token_cache.get_mut()[line_idx].is_none() {
             let line = buffer.line(line_idx).unwrap_or("");
             let tokens = self.highlight_line_ast(line_idx, line);
-            self.line_token_cache[line_idx] = Some(tokens);
+            self.line_token_cache.get_mut()[line_idx] = Some(tokens);
         }
-        self.line_token_cache[line_idx].as_deref().unwrap_or(&[])
+        self.line_token_cache.get_mut()[line_idx]
+            .as_deref()
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` if `line_idx` currently has memoized syntax tokens in `line_token_cache`.
+    pub fn is_line_cached(&self, line_idx: usize) -> bool {
+        self.line_token_cache
+            .borrow()
+            .get(line_idx)
+            .is_some_and(Option::is_some)
     }
 
     /// Tokenizes a single line statelessly (backwards-compatible helper).
@@ -3086,18 +3111,7 @@ impl SyntaxHighlighter {
         match self.language {
             Language::Json => {
                 let text = buffer.to_text();
-                if !text.trim().is_empty() {
-                    if let Err(err) = serde_json::from_str::<serde_json::Value>(&text) {
-                        let line = err.line().saturating_sub(1);
-                        let col = err.column().saturating_sub(1);
-                        out.push(SyntaxDiagnostic {
-                            start: Position::new(line, col),
-                            end: Position::new(line, col + 1),
-                            message: err.to_string(),
-                            is_warning: false,
-                        });
-                    }
-                }
+                return compute_structural_diagnostics_for_text(Language::Json, &text);
             }
             Language::XmlSdf | Language::Html => {
                 validate_xml_tags(buffer, &mut out);
@@ -3653,6 +3667,37 @@ fn compute_shell_fold_ranges(buffer: &LineBuffer) -> Vec<FoldRange> {
     ranges
 }
 
+/// Evaluates full-buffer structural syntax diagnostics (`JSON`, `XML/SDF`, `HTML`) on an owned
+/// text snapshot so background worker threads can validate large documents without blocking keystrokes.
+pub fn compute_structural_diagnostics_for_text(
+    lang: Language,
+    text: &str,
+) -> Vec<SyntaxDiagnostic> {
+    let mut out = Vec::new();
+    match lang {
+        Language::Json => {
+            if !text.trim().is_empty() {
+                if let Err(err) = serde_json::from_str::<serde_json::Value>(text) {
+                    let line = err.line().saturating_sub(1);
+                    let col = err.column().saturating_sub(1);
+                    out.push(SyntaxDiagnostic {
+                        start: Position::new(line, col),
+                        end: Position::new(line, col + 1),
+                        message: err.to_string(),
+                        is_warning: false,
+                    });
+                }
+            }
+        }
+        Language::XmlSdf | Language::Html => {
+            let buf = LineBuffer::from_str(text);
+            validate_xml_tags(&buf, &mut out);
+        }
+        _ => {}
+    }
+    out
+}
+
 impl crate::language::SyntaxProvider for SyntaxHighlighter {
     fn language_id(&self) -> crate::language::LanguageId {
         self.language().to_language_id()
@@ -3676,6 +3721,16 @@ impl crate::language::SyntaxProvider for SyntaxHighlighter {
     }
 
     fn tokenize_line(&self, line_idx: usize, line_text: &str) -> Vec<SyntaxToken> {
+        if let Ok(mut cache) = self.line_token_cache.try_borrow_mut() {
+            if line_idx < cache.len() {
+                if let Some(ref cached) = cache[line_idx] {
+                    return cached.clone();
+                }
+                let tokens = self.highlight_line_ast(line_idx, line_text);
+                cache[line_idx] = Some(tokens.clone());
+                return tokens;
+            }
+        }
         self.highlight_line_ast(line_idx, line_text)
     }
 

@@ -138,15 +138,43 @@ pub fn minimap_y_to_scroll_top(
     (target_slider_y / travel) * max_scroll
 }
 
-/// Emits a bounded, high-FPS `Vec<CanvasCommand>` display list for the Canvas2D minimap.
-///
-/// Even on a 100,000-line buffer this samples at most `ceil(minimap_height / line_pitch)` rows
-/// (~200–300 rows) with zero DOM node overhead.
-pub fn render_minimap_canvas_commands(
+/// Cached static syntax micro-bar layer for the Canvas2D minimap, keyed by document revision
+/// and layout parameters so scroll, cursor movement, and caret blinks skip buffer re-tokenization.
+#[derive(Debug, Clone)]
+pub struct MinimapCache {
+    edit_revision: u64,
+    line_count: usize,
+    language_id: String,
+    minimap_height_bits: u32,
+    config: MinimapConfig,
+    theme: EditorTheme,
+    base_commands: Vec<CanvasCommand>,
+    pub rebuild_count: u64,
+    pub hit_count: u64,
+}
+
+impl MinimapCache {
+    fn matches(
+        &self,
+        edit_revision: u64,
+        line_count: usize,
+        language_id: &str,
+        minimap_height: f32,
+        config: &MinimapConfig,
+        theme: &EditorTheme,
+    ) -> bool {
+        self.edit_revision == edit_revision
+            && self.line_count == line_count
+            && self.language_id == language_id
+            && self.minimap_height_bits == minimap_height.to_bits()
+            && &self.config == config
+            && &self.theme == theme
+    }
+}
+
+fn build_minimap_base_commands(
     editor: &CodeEditor,
-    scroll_top: f32,
-    viewport_height: f32,
-    editor_line_height: f32,
+    metrics: &MinimapMetrics,
     minimap_height: f32,
     config: &MinimapConfig,
     theme: &EditorTheme,
@@ -154,15 +182,6 @@ pub fn render_minimap_canvas_commands(
     let w = config.width.max(24.0);
     let h = minimap_height.max(24.0);
     let total_lines = editor.line_count().max(1);
-    let metrics = compute_minimap_metrics(
-        total_lines,
-        scroll_top,
-        viewport_height,
-        editor_line_height,
-        h,
-        config,
-    );
-
     let mut commands = Vec::with_capacity(metrics.max_rows * 3 + 32);
 
     // 1. Background fill
@@ -245,6 +264,20 @@ pub fn render_minimap_canvas_commands(
         }
     }
 
+    commands
+}
+
+fn append_minimap_overlays(
+    commands: &mut Vec<CanvasCommand>,
+    editor: &CodeEditor,
+    metrics: &MinimapMetrics,
+    minimap_height: f32,
+    config: &MinimapConfig,
+    theme: &EditorTheme,
+) {
+    let w = config.width.max(24.0);
+    let h = minimap_height.max(24.0);
+
     // 3. Search match markers (amber ticks)
     if config.show_search_matches && !editor.search().matches.is_empty() {
         let search_color = theme.minimap_search_rgba();
@@ -320,6 +353,92 @@ pub fn render_minimap_canvas_commands(
             line_width: 1.0,
         });
     }
+}
 
+/// Emits a bounded, high-FPS `Vec<CanvasCommand>` display list for the Canvas2D minimap,
+/// reusing `cache` across scroll, cursor movement, and caret blinks when document revision
+/// and minimap layout/theme are unchanged.
+pub fn render_minimap_canvas_commands_cached(
+    editor: &CodeEditor,
+    scroll_top: f32,
+    viewport_height: f32,
+    editor_line_height: f32,
+    minimap_height: f32,
+    config: &MinimapConfig,
+    theme: &EditorTheme,
+    cache: &mut Option<MinimapCache>,
+) -> Vec<CanvasCommand> {
+    let h = minimap_height.max(24.0);
+    let total_lines = editor.line_count().max(1);
+    let metrics = compute_minimap_metrics(
+        total_lines,
+        scroll_top,
+        viewport_height,
+        editor_line_height,
+        h,
+        config,
+    );
+    let edit_rev = editor.edit_revision();
+    let lang_id = editor.language_id().as_str();
+
+    let mut commands = match cache {
+        Some(existing)
+            if existing.matches(edit_rev, total_lines, lang_id, h, config, theme) =>
+        {
+            existing.hit_count = existing.hit_count.saturating_add(1);
+            let mut cmds = Vec::with_capacity(existing.base_commands.len() + 32);
+            cmds.extend_from_slice(&existing.base_commands);
+            cmds
+        }
+        slot => {
+            let prev_rebuilds = slot.as_ref().map_or(0, |c| c.rebuild_count);
+            let prev_hits = slot.as_ref().map_or(0, |c| c.hit_count);
+            let base = build_minimap_base_commands(editor, &metrics, h, config, theme);
+            let mut cmds = Vec::with_capacity(base.len() + 32);
+            cmds.extend_from_slice(&base);
+            *slot = Some(MinimapCache {
+                edit_revision: edit_rev,
+                line_count: total_lines,
+                language_id: lang_id.to_string(),
+                minimap_height_bits: h.to_bits(),
+                config: *config,
+                theme: theme.clone(),
+                base_commands: base,
+                rebuild_count: prev_rebuilds.saturating_add(1),
+                hit_count: prev_hits,
+            });
+            cmds
+        }
+    };
+
+    append_minimap_overlays(&mut commands, editor, &metrics, h, config, theme);
+    commands
+}
+
+/// Emits a bounded, high-FPS `Vec<CanvasCommand>` display list for the Canvas2D minimap.
+///
+/// Even on a 100,000-line buffer this samples at most `ceil(minimap_height / line_pitch)` rows
+/// (~200–300 rows) with zero DOM node overhead.
+pub fn render_minimap_canvas_commands(
+    editor: &CodeEditor,
+    scroll_top: f32,
+    viewport_height: f32,
+    editor_line_height: f32,
+    minimap_height: f32,
+    config: &MinimapConfig,
+    theme: &EditorTheme,
+) -> Vec<CanvasCommand> {
+    let h = minimap_height.max(24.0);
+    let total_lines = editor.line_count().max(1);
+    let metrics = compute_minimap_metrics(
+        total_lines,
+        scroll_top,
+        viewport_height,
+        editor_line_height,
+        h,
+        config,
+    );
+    let mut commands = build_minimap_base_commands(editor, &metrics, h, config, theme);
+    append_minimap_overlays(&mut commands, editor, &metrics, h, config, theme);
     commands
 }

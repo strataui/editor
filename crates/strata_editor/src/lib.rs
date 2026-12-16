@@ -77,7 +77,7 @@ pub use lsp::{
 pub use markdown::{from_markdown, to_markdown};
 pub use minimap::{
     compute_minimap_metrics, minimap_y_to_scroll_top, render_minimap_canvas_commands,
-    MinimapConfig, MinimapMetrics,
+    render_minimap_canvas_commands_cached, MinimapCache, MinimapConfig, MinimapMetrics,
 };
 pub use model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
 pub use search::{FindReplaceState, SearchMatch};
@@ -140,7 +140,7 @@ pub mod prelude {
     pub use crate::markdown::{from_markdown, to_markdown};
     pub use crate::minimap::{
         compute_minimap_metrics, minimap_y_to_scroll_top, render_minimap_canvas_commands,
-        MinimapConfig, MinimapMetrics,
+        render_minimap_canvas_commands_cached, MinimapCache, MinimapConfig, MinimapMetrics,
     };
     pub use crate::model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
     pub use crate::search::{FindReplaceState, SearchMatch};

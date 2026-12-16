@@ -18,6 +18,7 @@ use strata_dom::{
 use strata_macro::component;
 use strata_render::canvas2d::CanvasCommand;
 
+use crate::buffer::LineBuffer;
 use crate::code_editor::{
     CodeEditor, EditorIntelligenceRequest, MultiCursorModifier, RenderWhitespace,
 };
@@ -31,7 +32,7 @@ use crate::language::{
     CodeAction, DetectedColor, InlayHint, LanguageConfig, LanguageId, LanguageRegistry,
     RequestContext, SourceLocation, SyntaxProvider, SyntaxToken, TokenType,
 };
-use crate::minimap::{render_minimap_canvas_commands, MinimapConfig};
+use crate::minimap::{render_minimap_canvas_commands_cached, MinimapCache, MinimapConfig};
 #[cfg(feature = "builtin-syntax")]
 use crate::syntax::Language;
 use crate::theme::EditorTheme;
@@ -66,6 +67,15 @@ pub struct CodeEditorOptions {
     pub theme: Option<EditorTheme>,
     pub class: String,
     pub on_change: Option<Rc<dyn Fn(String)>>,
+    /// Lightweight O(1) edit notification invoked immediately on buffer mutation with the
+    /// monotonic `edit_revision()` without materializing a full-document `String`.
+    pub on_change_revision: Option<Rc<dyn Fn(u64)>>,
+    /// Optional debounce delay (in milliseconds) for `on_change` full-text callbacks.
+    /// When `Some(ms)` with `ms > 0`, `editor.text()` is deferred until typing pauses.
+    pub on_change_debounce_ms: Option<u64>,
+    /// Optional debounce delay (in milliseconds) for incremental syntax diagnostics
+    /// (`Some(150)` default; `None` or `Some(0)` runs synchronously on every edit).
+    pub diagnostics_debounce_ms: Option<u64>,
     pub on_gutter_click: Option<Rc<dyn Fn(usize)>>,
     pub on_completion_accept: Option<Rc<dyn Fn(String)>>,
     pub on_context_menu: Option<Rc<dyn Fn(f32, f32)>>,
@@ -104,6 +114,12 @@ impl std::fmt::Debug for CodeEditorOptions {
             .field("theme", &self.theme)
             .field("class", &self.class)
             .field("on_change", &self.on_change.as_ref().map(|_| "<callback>"))
+            .field(
+                "on_change_revision",
+                &self.on_change_revision.as_ref().map(|_| "<callback>"),
+            )
+            .field("on_change_debounce_ms", &self.on_change_debounce_ms)
+            .field("diagnostics_debounce_ms", &self.diagnostics_debounce_ms)
             .field(
                 "on_gutter_click",
                 &self.on_gutter_click.as_ref().map(|_| "<callback>"),
@@ -152,6 +168,9 @@ impl Default for CodeEditorOptions {
             theme: None,
             class: String::new(),
             on_change: None,
+            on_change_revision: None,
+            on_change_debounce_ms: None,
+            diagnostics_debounce_ms: Some(150),
             on_gutter_click: None,
             on_completion_accept: None,
             on_context_menu: None,
@@ -167,6 +186,14 @@ impl Default for CodeEditorOptions {
     }
 }
 
+#[derive(Default)]
+struct PendingChangeState {
+    on_change_timer: Option<strata_dom::TimerId>,
+    diag_timer: Option<strata_dom::TimerId>,
+    last_on_change: Option<Rc<dyn Fn(String)>>,
+    last_notified_revision: u64,
+}
+
 /// Reactive shared handle to a [`CodeEditor`] instance.
 ///
 /// Wraps `Rc<RefCell<CodeEditor>>` alongside a reactive `Signal<u64>` revision counter so
@@ -178,6 +205,8 @@ pub struct CodeEditorHandle {
     revision: Signal<u64>,
     minimap_dragging: Rc<std::cell::Cell<bool>>,
     measured_viewport_height: Rc<std::cell::Cell<Option<f32>>>,
+    minimap_cache: Rc<RefCell<Option<MinimapCache>>>,
+    pending_change: Rc<RefCell<PendingChangeState>>,
     #[cfg(feature = "builtin-lsp")]
     lsp_attachment: Rc<RefCell<Option<LspAttachment>>>,
 }
@@ -202,6 +231,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            minimap_cache: Rc::new(RefCell::new(None)),
+            pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
@@ -222,6 +253,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            minimap_cache: Rc::new(RefCell::new(None)),
+            pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
@@ -235,6 +268,8 @@ impl CodeEditorHandle {
             revision: Signal::new(0),
             minimap_dragging: Rc::new(std::cell::Cell::new(false)),
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
+            minimap_cache: Rc::new(RefCell::new(None)),
+            pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
@@ -245,6 +280,8 @@ impl CodeEditorHandle {
         revision: Signal<u64>,
         minimap_dragging: Rc<std::cell::Cell<bool>>,
         measured_viewport_height: Rc<std::cell::Cell<Option<f32>>>,
+        minimap_cache: Rc<RefCell<Option<MinimapCache>>>,
+        pending_change: Rc<RefCell<PendingChangeState>>,
         #[cfg(feature = "builtin-lsp")] lsp_attachment: Rc<RefCell<Option<LspAttachment>>>,
     ) -> Self {
         Self {
@@ -252,8 +289,129 @@ impl CodeEditorHandle {
             revision,
             minimap_dragging,
             measured_viewport_height,
+            minimap_cache,
+            pending_change,
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment,
+        }
+    }
+
+    /// Returns the monotonic buffer-mutation revision (`CodeEditor::edit_revision`) without
+    /// serializing the underlying text rope.
+    pub fn edit_revision(&self) -> u64 {
+        let _ = self.revision.get();
+        self.inner.borrow().edit_revision()
+    }
+
+    /// Executes a zero-copy read-only closure directly against the underlying [`LineBuffer`] rope.
+    pub fn with_buffer<R>(&self, f: impl FnOnce(&LineBuffer) -> R) -> R {
+        let _ = self.revision.get();
+        let guard = self.inner.borrow();
+        f(guard.buffer())
+    }
+
+    /// Polls debounced/worker syntax diagnostics and bumps the revision signal if updated.
+    pub fn poll_diagnostics(&self) -> bool {
+        let changed = self.inner.borrow_mut().poll_diagnostics();
+        if changed {
+            self.notify();
+        }
+        changed
+    }
+
+    /// Immediately flushes any pending debounced `on_change` text callback.
+    pub fn flush_pending_change(&self) {
+        let cb_opt = {
+            let mut st = self.pending_change.borrow_mut();
+            if let Some(tid) = st.on_change_timer.take() {
+                strata_dom::cancel_timeout(tid);
+            }
+            let cur_rev = self.inner.borrow().edit_revision();
+            if cur_rev == st.last_notified_revision {
+                None
+            } else {
+                st.last_notified_revision = cur_rev;
+                st.last_on_change.clone()
+            }
+        };
+        if let Some(cb) = cb_opt {
+            let text = self.inner.borrow().text();
+            cb(text);
+        }
+    }
+
+    fn schedule_diagnostics_poll_timer(&self, delay_ms: u64) {
+        let mut st = self.pending_change.borrow_mut();
+        if let Some(tid) = st.diag_timer.take() {
+            strata_dom::cancel_timeout(tid);
+        }
+        let h_cb = self.clone();
+        let tid = strata_dom::schedule_timeout(
+            std::time::Duration::from_millis(delay_ms),
+            move || {
+                {
+                    let mut st_inner = h_cb.pending_change.borrow_mut();
+                    st_inner.diag_timer = None;
+                }
+                let changed = h_cb.inner.borrow_mut().poll_diagnostics();
+                if changed {
+                    h_cb.notify();
+                }
+                if h_cb.inner.borrow().has_in_flight_diagnostics() {
+                    h_cb.schedule_diagnostics_poll_timer(16);
+                }
+            },
+        );
+        st.diag_timer = Some(tid);
+    }
+
+    fn notify_edit_change(
+        &self,
+        before_edit_rev: u64,
+        on_change: Option<&Rc<dyn Fn(String)>>,
+        on_change_revision: Option<&Rc<dyn Fn(u64)>>,
+        on_change_debounce_ms: Option<u64>,
+        diagnostics_debounce_ms: Option<u64>,
+    ) {
+        let after_rev = self.inner.borrow().edit_revision();
+        if after_rev == before_edit_rev {
+            return;
+        }
+        if let Some(rev_cb) = on_change_revision {
+            rev_cb(after_rev);
+        }
+        if let Some(cb) = on_change {
+            if let Some(ms) = on_change_debounce_ms.filter(|&m| m > 0) {
+                let mut st = self.pending_change.borrow_mut();
+                if let Some(tid) = st.on_change_timer.take() {
+                    strata_dom::cancel_timeout(tid);
+                }
+                st.last_on_change = Some(Rc::clone(cb));
+                let h_flush = self.clone();
+                let tid = strata_dom::schedule_timeout(
+                    std::time::Duration::from_millis(ms),
+                    move || {
+                        h_flush.flush_pending_change();
+                    },
+                );
+                st.on_change_timer = Some(tid);
+            } else {
+                {
+                    let mut st = self.pending_change.borrow_mut();
+                    if let Some(tid) = st.on_change_timer.take() {
+                        strata_dom::cancel_timeout(tid);
+                    }
+                    st.last_on_change = Some(Rc::clone(cb));
+                    st.last_notified_revision = after_rev;
+                }
+                let text = self.inner.borrow().text();
+                cb(text);
+            }
+        }
+        if let Some(diag_ms) = diagnostics_debounce_ms.filter(|&m| m > 0) {
+            if self.inner.borrow().has_pending_diagnostics() {
+                self.schedule_diagnostics_poll_timer(diag_ms);
+            }
         }
     }
 
@@ -779,6 +937,8 @@ pub fn use_code_editor_raw(initial_text: &str) -> CodeEditorHandle {
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
         Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<MinimapCache>>>,
+        Rc<RefCell<PendingChangeState>>,
         Rc<RefCell<Option<LspAttachment>>>,
     );
     #[cfg(not(feature = "builtin-lsp"))]
@@ -786,46 +946,60 @@ pub fn use_code_editor_raw(initial_text: &str) -> CodeEditorHandle {
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
         Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<MinimapCache>>>,
+        Rc<RefCell<PendingChangeState>>,
     );
     let shared_ref = use_ref::<Option<EditorHookState>>(None);
     let revision = use_signal(0u64);
     #[cfg(feature = "builtin-lsp")]
-    let (shared, minimap_dragging, measured_vh, lsp_att) = shared_ref.with_mut(|slot| {
-        let entry = slot.get_or_insert_with(|| {
+    let (shared, minimap_dragging, measured_vh, minimap_cache, pending_change, lsp_att) =
+        shared_ref.with_mut(|slot| {
+            let entry = slot.get_or_insert_with(|| {
+                (
+                    Rc::new(RefCell::new(CodeEditor::new_raw(initial_text))),
+                    Rc::new(std::cell::Cell::new(false)),
+                    Rc::new(std::cell::Cell::new(None)),
+                    Rc::new(RefCell::new(None)),
+                    Rc::new(RefCell::new(PendingChangeState::default())),
+                    Rc::new(RefCell::new(None)),
+                )
+            });
             (
-                Rc::new(RefCell::new(CodeEditor::new_raw(initial_text))),
-                Rc::new(std::cell::Cell::new(false)),
-                Rc::new(std::cell::Cell::new(None)),
-                Rc::new(RefCell::new(None)),
+                Rc::clone(&entry.0),
+                Rc::clone(&entry.1),
+                Rc::clone(&entry.2),
+                Rc::clone(&entry.3),
+                Rc::clone(&entry.4),
+                Rc::clone(&entry.5),
             )
         });
-        (
-            Rc::clone(&entry.0),
-            Rc::clone(&entry.1),
-            Rc::clone(&entry.2),
-            Rc::clone(&entry.3),
-        )
-    });
     #[cfg(not(feature = "builtin-lsp"))]
-    let (shared, minimap_dragging, measured_vh) = shared_ref.with_mut(|slot| {
-        let entry = slot.get_or_insert_with(|| {
+    let (shared, minimap_dragging, measured_vh, minimap_cache, pending_change) =
+        shared_ref.with_mut(|slot| {
+            let entry = slot.get_or_insert_with(|| {
+                (
+                    Rc::new(RefCell::new(CodeEditor::new_raw(initial_text))),
+                    Rc::new(std::cell::Cell::new(false)),
+                    Rc::new(std::cell::Cell::new(None)),
+                    Rc::new(RefCell::new(None)),
+                    Rc::new(RefCell::new(PendingChangeState::default())),
+                )
+            });
             (
-                Rc::new(RefCell::new(CodeEditor::new_raw(initial_text))),
-                Rc::new(std::cell::Cell::new(false)),
-                Rc::new(std::cell::Cell::new(None)),
+                Rc::clone(&entry.0),
+                Rc::clone(&entry.1),
+                Rc::clone(&entry.2),
+                Rc::clone(&entry.3),
+                Rc::clone(&entry.4),
             )
         });
-        (
-            Rc::clone(&entry.0),
-            Rc::clone(&entry.1),
-            Rc::clone(&entry.2),
-        )
-    });
     CodeEditorHandle::from_parts(
         shared,
         revision,
         minimap_dragging,
         measured_vh,
+        minimap_cache,
+        pending_change,
         #[cfg(feature = "builtin-lsp")]
         lsp_att,
     )
@@ -839,6 +1013,8 @@ pub fn use_code_editor(initial_text: &str, language: Language) -> CodeEditorHand
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
         Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<MinimapCache>>>,
+        Rc<RefCell<PendingChangeState>>,
         Rc<RefCell<Option<LspAttachment>>>,
     );
     #[cfg(not(feature = "builtin-lsp"))]
@@ -846,46 +1022,60 @@ pub fn use_code_editor(initial_text: &str, language: Language) -> CodeEditorHand
         Rc<RefCell<CodeEditor>>,
         Rc<std::cell::Cell<bool>>,
         Rc<std::cell::Cell<Option<f32>>>,
+        Rc<RefCell<Option<MinimapCache>>>,
+        Rc<RefCell<PendingChangeState>>,
     );
     let shared_ref = use_ref::<Option<EditorHookState>>(None);
     let revision = use_signal(0u64);
     #[cfg(feature = "builtin-lsp")]
-    let (shared, minimap_dragging, measured_vh, lsp_att) = shared_ref.with_mut(|slot| {
-        let entry = slot.get_or_insert_with(|| {
+    let (shared, minimap_dragging, measured_vh, minimap_cache, pending_change, lsp_att) =
+        shared_ref.with_mut(|slot| {
+            let entry = slot.get_or_insert_with(|| {
+                (
+                    Rc::new(RefCell::new(CodeEditor::new(initial_text, language))),
+                    Rc::new(std::cell::Cell::new(false)),
+                    Rc::new(std::cell::Cell::new(None)),
+                    Rc::new(RefCell::new(None)),
+                    Rc::new(RefCell::new(PendingChangeState::default())),
+                    Rc::new(RefCell::new(None)),
+                )
+            });
             (
-                Rc::new(RefCell::new(CodeEditor::new(initial_text, language))),
-                Rc::new(std::cell::Cell::new(false)),
-                Rc::new(std::cell::Cell::new(None)),
-                Rc::new(RefCell::new(None)),
+                Rc::clone(&entry.0),
+                Rc::clone(&entry.1),
+                Rc::clone(&entry.2),
+                Rc::clone(&entry.3),
+                Rc::clone(&entry.4),
+                Rc::clone(&entry.5),
             )
         });
-        (
-            Rc::clone(&entry.0),
-            Rc::clone(&entry.1),
-            Rc::clone(&entry.2),
-            Rc::clone(&entry.3),
-        )
-    });
     #[cfg(not(feature = "builtin-lsp"))]
-    let (shared, minimap_dragging, measured_vh) = shared_ref.with_mut(|slot| {
-        let entry = slot.get_or_insert_with(|| {
+    let (shared, minimap_dragging, measured_vh, minimap_cache, pending_change) =
+        shared_ref.with_mut(|slot| {
+            let entry = slot.get_or_insert_with(|| {
+                (
+                    Rc::new(RefCell::new(CodeEditor::new(initial_text, language))),
+                    Rc::new(std::cell::Cell::new(false)),
+                    Rc::new(std::cell::Cell::new(None)),
+                    Rc::new(RefCell::new(None)),
+                    Rc::new(RefCell::new(PendingChangeState::default())),
+                )
+            });
             (
-                Rc::new(RefCell::new(CodeEditor::new(initial_text, language))),
-                Rc::new(std::cell::Cell::new(false)),
-                Rc::new(std::cell::Cell::new(None)),
+                Rc::clone(&entry.0),
+                Rc::clone(&entry.1),
+                Rc::clone(&entry.2),
+                Rc::clone(&entry.3),
+                Rc::clone(&entry.4),
             )
         });
-        (
-            Rc::clone(&entry.0),
-            Rc::clone(&entry.1),
-            Rc::clone(&entry.2),
-        )
-    });
     CodeEditorHandle::from_parts(
         shared,
         revision,
         minimap_dragging,
         measured_vh,
+        minimap_cache,
+        pending_change,
         #[cfg(feature = "builtin-lsp")]
         lsp_att,
     )
@@ -913,6 +1103,9 @@ pub fn CodeEditorWidget(
     line_height: Option<f32>,
     viewport_height: Option<f32>,
     on_change: Option<Rc<dyn Fn(String)>>,
+    on_change_revision: Option<Rc<dyn Fn(u64)>>,
+    on_change_debounce_ms: Option<u64>,
+    diagnostics_debounce_ms: Option<u64>,
     class: Option<&'static str>,
 ) -> View {
     if let Some(lang) = language {
@@ -925,6 +1118,7 @@ pub fn CodeEditorWidget(
         handle.inner.borrow_mut().set_read_only(ro);
     }
 
+    let defaults = CodeEditorOptions::default();
     let options = CodeEditorOptions {
         show_line_numbers: show_line_numbers.unwrap_or(true),
         show_fold_gutter: show_fold_gutter.unwrap_or(true),
@@ -938,7 +1132,10 @@ pub fn CodeEditorWidget(
         theme,
         class: class.unwrap_or("").to_string(),
         on_change,
-        ..CodeEditorOptions::default()
+        on_change_revision,
+        on_change_debounce_ms,
+        diagnostics_debounce_ms: diagnostics_debounce_ms.or(defaults.diagnostics_debounce_ms),
+        ..defaults
     };
 
     View::new(render_interactive_editor(&handle, &options))
@@ -960,12 +1157,16 @@ pub fn CodeEditorWidget(
     line_height: Option<f32>,
     viewport_height: Option<f32>,
     on_change: Option<Rc<dyn Fn(String)>>,
+    on_change_revision: Option<Rc<dyn Fn(u64)>>,
+    on_change_debounce_ms: Option<u64>,
+    diagnostics_debounce_ms: Option<u64>,
     class: Option<&'static str>,
 ) -> View {
     if let Some(ro) = read_only {
         handle.inner.borrow_mut().set_read_only(ro);
     }
 
+    let defaults = CodeEditorOptions::default();
     let options = CodeEditorOptions {
         show_line_numbers: show_line_numbers.unwrap_or(true),
         show_fold_gutter: show_fold_gutter.unwrap_or(true),
@@ -979,7 +1180,10 @@ pub fn CodeEditorWidget(
         theme,
         class: class.unwrap_or("").to_string(),
         on_change,
-        ..CodeEditorOptions::default()
+        on_change_revision,
+        on_change_debounce_ms,
+        diagnostics_debounce_ms: diagnostics_debounce_ms.or(defaults.diagnostics_debounce_ms),
+        ..defaults
     };
 
     View::new(render_interactive_editor(&handle, &options))
@@ -1022,13 +1226,20 @@ pub fn render_interactive_editor(
         .unwrap_or(DEFAULT_AUTO_VIEWPORT_HEIGHT)
         .max(80.0);
 
-    // Synchronize layout metrics & fold cache once per render pass.
+    // Synchronize layout metrics, diagnostics debounce, & fold cache once per render pass.
     {
         let mut ed = handle.inner.borrow_mut();
         ed.set_read_only(options.read_only);
         ed.set_line_height(options.line_height);
         ed.set_viewport_height(effective_vh);
         ed.set_char_width((options.font_size * 0.60).max(5.5));
+        ed.set_diagnostics_debounce(
+            options
+                .diagnostics_debounce_ms
+                .filter(|&m| m > 0)
+                .map(std::time::Duration::from_millis),
+        );
+        let _ = ed.poll_diagnostics();
         let _ = ed.ensure_folds_cached();
     }
 
@@ -1543,6 +1754,9 @@ pub fn render_interactive_editor(
             &ed,
             &theme,
             options.on_change.clone(),
+            options.on_change_revision.clone(),
+            options.on_change_debounce_ms,
+            options.diagnostics_debounce_ms,
         ));
     }
 
@@ -1563,6 +1777,9 @@ pub fn render_interactive_editor(
             let h_comp = handle.clone();
             let on_accept = options.on_completion_accept.clone();
             let on_chg = options.on_change.clone();
+            let on_chg_rev = options.on_change_revision.clone();
+            let chg_debounce = options.on_change_debounce_ms;
+            let diag_debounce = options.diagnostics_debounce_ms;
             let row_bg = if is_sel {
                 theme.selection_bg.as_str()
             } else {
@@ -1605,21 +1822,21 @@ pub fn render_interactive_editor(
                     Attribute::property("style", format!("background-color: {row_bg};")),
                     Attribute::event_listener(EventType::Click, move |e: Event| {
                         e.stop_propagation();
-                        let mut updated_text: Option<String> = None;
-                        let accepted = h_comp.with_editor_mut(|editor| {
+                        let (accepted, before_rev) = h_comp.with_editor_mut(|editor| {
+                            let before_rev = editor.edit_revision();
                             editor.decorations_mut().completion.selected = idx;
-                            let res = editor.accept_completion();
-                            if res.is_some() && on_chg.is_some() {
-                                updated_text = Some(editor.text());
-                            }
-                            res
+                            (editor.accept_completion(), before_rev)
                         });
                         if let (Some(cb), Some(lbl)) = (&on_accept, accepted) {
                             cb(lbl);
                         }
-                        if let (Some(cb), Some(txt)) = (&on_chg, updated_text) {
-                            cb(txt);
-                        }
+                        h_comp.notify_edit_change(
+                            before_rev,
+                            on_chg.as_ref(),
+                            on_chg_rev.as_ref(),
+                            chg_debounce,
+                            diag_debounce,
+                        );
                     }),
                 ],
                 row_kids,
@@ -1766,6 +1983,9 @@ pub fn render_interactive_editor(
             let h_ca = handle.clone();
             let on_ca = options.on_code_action.clone();
             let on_chg = options.on_change.clone();
+            let on_chg_rev = options.on_change_revision.clone();
+            let chg_debounce = options.on_change_debounce_ms;
+            let diag_debounce = options.diagnostics_debounce_ms;
             let row_bg = if is_sel {
                 theme.selection_bg.as_str()
             } else {
@@ -1780,21 +2000,21 @@ pub fn render_interactive_editor(
                     Attribute::property("style", format!("background-color: {row_bg}; color: {};", theme.fg)),
                     Attribute::event_listener(EventType::Click, move |e: Event| {
                         e.stop_propagation();
-                        let mut updated_text: Option<String> = None;
-                        let accepted = h_ca.with_editor_mut(|editor| {
+                        let (accepted, before_rev) = h_ca.with_editor_mut(|editor| {
+                            let before_rev = editor.edit_revision();
                             editor.decorations_mut().code_actions.selected = idx;
-                            let res = editor.accept_code_action();
-                            if res.is_some() && on_chg.is_some() {
-                                updated_text = Some(editor.text());
-                            }
-                            res
+                            (editor.accept_code_action(), before_rev)
                         });
                         if let (Some(cb), Some(act)) = (&on_ca, accepted) {
                             cb(act);
                         }
-                        if let (Some(cb), Some(txt)) = (&on_chg, updated_text) {
-                            cb(txt);
-                        }
+                        h_ca.notify_edit_change(
+                            before_rev,
+                            on_chg.as_ref(),
+                            on_chg_rev.as_ref(),
+                            chg_debounce,
+                            diag_debounce,
+                        );
                     }),
                 ],
                 vec![NodeBlueprint::text(action.title.clone())],
@@ -1953,15 +2173,19 @@ pub fn render_interactive_editor(
     let mut body_children = vec![viewport_node];
     if options.show_minimap {
         let minimap_cfg = options.minimap;
-        let commands: Arc<Vec<CanvasCommand>> = Arc::new(render_minimap_canvas_commands(
-            &ed,
-            scroll_top,
-            effective_vh,
-            effective_lh,
-            effective_vh,
-            &minimap_cfg,
-            &theme,
-        ));
+        let commands: Arc<Vec<CanvasCommand>> = {
+            let mut mm_cache = handle.minimap_cache.borrow_mut();
+            Arc::new(render_minimap_canvas_commands_cached(
+                &ed,
+                scroll_top,
+                effective_vh,
+                effective_lh,
+                effective_vh,
+                &minimap_cfg,
+                &theme,
+                &mut *mm_cache,
+            ))
+        };
         let h_mm_down = handle.clone();
         let h_mm_move = handle.clone();
         let h_mm_up = handle.clone();
@@ -2041,8 +2265,14 @@ pub fn render_interactive_editor(
 
     let h_key = handle.clone();
     let on_change_key = options.on_change.clone();
+    let on_change_rev_key = options.on_change_revision.clone();
     let h_input = handle.clone();
     let on_change_input = options.on_change.clone();
+    let on_change_rev_input = options.on_change_revision.clone();
+    let chg_debounce_key = options.on_change_debounce_ms;
+    let chg_debounce_input = options.on_change_debounce_ms;
+    let diag_debounce_key = options.diagnostics_debounce_ms;
+    let diag_debounce_input = options.diagnostics_debounce_ms;
     let reg_key = options.language_registry.clone();
     let doc_uri_key = options.document_uri.clone();
     let ws_root_key = options.workspace_root.clone();
@@ -2080,17 +2310,10 @@ pub fn render_interactive_editor(
                 ),
             ),
             Attribute::event_listener(EventType::KeyDown, move |e: Event| {
-                let mut mutated_text: Option<String> = None;
-                let handled = h_key.with_editor_mut(|editor| {
+                let (handled, before_edit_rev) = h_key.with_editor_mut(|editor| {
                     let before_edit_rev = editor.edit_revision();
                     let handled = editor.handle_key_event(&e);
-                    if handled
-                        && on_change_key.is_some()
-                        && editor.edit_revision() != before_edit_rev
-                    {
-                        mutated_text = Some(editor.text());
-                    }
-                    handled
+                    (handled, before_edit_rev)
                 });
                 if handled {
                     e.prevent_default();
@@ -2101,23 +2324,20 @@ pub fn render_interactive_editor(
                         ws_root_key.as_deref(),
                         on_def_key.as_ref(),
                     );
-                    if let (Some(cb), Some(text)) = (&on_change_key, mutated_text) {
-                        cb(text);
-                    }
+                    h_key.notify_edit_change(
+                        before_edit_rev,
+                        on_change_key.as_ref(),
+                        on_change_rev_key.as_ref(),
+                        chg_debounce_key,
+                        diag_debounce_key,
+                    );
                 }
             }),
             Attribute::event_listener(EventType::Input, move |e: Event| {
-                let mut mutated_text: Option<String> = None;
-                let handled = h_input.with_editor_mut(|editor| {
+                let (handled, before_edit_rev) = h_input.with_editor_mut(|editor| {
                     let before_edit_rev = editor.edit_revision();
                     let handled = editor.handle_input_event(&e);
-                    if handled
-                        && on_change_input.is_some()
-                        && editor.edit_revision() != before_edit_rev
-                    {
-                        mutated_text = Some(editor.text());
-                    }
-                    handled
+                    (handled, before_edit_rev)
                 });
                 if handled {
                     e.prevent_default();
@@ -2128,9 +2348,13 @@ pub fn render_interactive_editor(
                         ws_root_input.as_deref(),
                         on_def_input.as_ref(),
                     );
-                    if let (Some(cb), Some(text)) = (&on_change_input, mutated_text) {
-                        cb(text);
-                    }
+                    h_input.notify_edit_change(
+                        before_edit_rev,
+                        on_change_input.as_ref(),
+                        on_change_rev_input.as_ref(),
+                        chg_debounce_input,
+                        diag_debounce_input,
+                    );
                 }
             }),
         ],
@@ -2619,6 +2843,9 @@ fn build_find_replace_bar(
     ed: &CodeEditor,
     theme: &EditorTheme,
     on_change: Option<Rc<dyn Fn(String)>>,
+    on_change_revision: Option<Rc<dyn Fn(u64)>>,
+    on_change_debounce_ms: Option<u64>,
+    diagnostics_debounce_ms: Option<u64>,
 ) -> NodeBlueprint {
     let search = ed.search();
     let status = if search.query.is_empty() {
@@ -2823,6 +3050,9 @@ fn build_find_replace_bar(
         let cb_repl_enter = on_change.clone();
         let cb_one = on_change.clone();
         let cb_all = on_change;
+        let rev_repl_enter = on_change_revision.clone();
+        let rev_one = on_change_revision.clone();
+        let rev_all = on_change_revision;
 
         let replace_input_box = NodeBlueprint::element(
             Tag::Div,
@@ -2860,15 +3090,18 @@ fn build_find_replace_bar(
                                 "Enter" => {
                                     e.prevent_default();
                                     e.stop_propagation();
-                                    let updated = h_repl_key.with_editor_mut(|editor| {
-                                        if editor.replace_current() {
-                                            Some(editor.text())
-                                        } else {
-                                            None
-                                        }
+                                    let (replaced, before_rev) = h_repl_key.with_editor_mut(|editor| {
+                                        let before_rev = editor.edit_revision();
+                                        (editor.replace_current(), before_rev)
                                     });
-                                    if let (Some(cb), Some(text)) = (&cb_repl_enter, updated) {
-                                        cb(text);
+                                    if replaced {
+                                        h_repl_key.notify_edit_change(
+                                            before_rev,
+                                            cb_repl_enter.as_ref(),
+                                            rev_repl_enter.as_ref(),
+                                            on_change_debounce_ms,
+                                            diagnostics_debounce_ms,
+                                        );
                                     }
                                 }
                                 _ => {
@@ -2905,15 +3138,18 @@ fn build_find_replace_bar(
                     false,
                     "replace",
                     Box::new(move |_| {
-                        let updated = h_repl_one.with_editor_mut(|editor| {
-                            if editor.replace_current() {
-                                Some(editor.text())
-                            } else {
-                                None
-                            }
+                        let (replaced, before_rev) = h_repl_one.with_editor_mut(|editor| {
+                            let before_rev = editor.edit_revision();
+                            (editor.replace_current(), before_rev)
                         });
-                        if let (Some(cb), Some(text)) = (&cb_one, updated) {
-                            cb(text);
+                        if replaced {
+                            h_repl_one.notify_edit_change(
+                                before_rev,
+                                cb_one.as_ref(),
+                                rev_one.as_ref(),
+                                on_change_debounce_ms,
+                                diagnostics_debounce_ms,
+                            );
                         }
                     }),
                 ),
@@ -2923,15 +3159,18 @@ fn build_find_replace_bar(
                     false,
                     "replace-all",
                     Box::new(move |_| {
-                        let updated = h_repl_all.with_editor_mut(|editor| {
-                            if editor.replace_all() > 0 {
-                                Some(editor.text())
-                            } else {
-                                None
-                            }
+                        let (count, before_rev) = h_repl_all.with_editor_mut(|editor| {
+                            let before_rev = editor.edit_revision();
+                            (editor.replace_all(), before_rev)
                         });
-                        if let (Some(cb), Some(text)) = (&cb_all, updated) {
-                            cb(text);
+                        if count > 0 {
+                            h_repl_all.notify_edit_change(
+                                before_rev,
+                                cb_all.as_ref(),
+                                rev_all.as_ref(),
+                                on_change_debounce_ms,
+                                diagnostics_debounce_ms,
+                            );
                         }
                     }),
                 ),
