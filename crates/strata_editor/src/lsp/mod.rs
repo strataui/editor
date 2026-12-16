@@ -13,6 +13,8 @@ pub mod python;
 #[cfg(feature = "builtin-lsp-rust")]
 pub mod rust_analyzer;
 pub mod transport;
+#[cfg(feature = "builtin-lsp-toml")]
+pub mod toml;
 #[cfg(feature = "builtin-lsp-ts")]
 pub mod typescript;
 
@@ -42,6 +44,8 @@ pub use rust_analyzer::{
     RUST_ANALYZER_TRIGGER_SEQUENCES,
 };
 pub use transport::{read_lsp_message, write_lsp_message, LspIoTransport};
+#[cfg(feature = "builtin-lsp-toml")]
+pub use toml::{register_taplo_extension, TaploConfig, TAPLO_TRIGGER_SEQUENCES};
 #[cfg(feature = "builtin-lsp-ts")]
 pub use typescript::{
     register_javascript_extension, register_typescript_extension, TypeScriptLspConfig,

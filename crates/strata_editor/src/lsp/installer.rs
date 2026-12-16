@@ -28,11 +28,19 @@ pub enum ManagedLspServer {
     Rust,
     /// TypeScript / JavaScript (`typescript-language-server`).
     TypeScript,
+    /// TOML (`taplo`).
+    Toml,
 }
 
 impl ManagedLspServer {
     /// All built-in language servers supported for automated installation.
-    pub const ALL: &'static [Self] = &[Self::Python, Self::Cpp, Self::Rust, Self::TypeScript];
+    pub const ALL: &'static [Self] = &[
+        Self::Python,
+        Self::Cpp,
+        Self::Rust,
+        Self::TypeScript,
+        Self::Toml,
+    ];
 
     /// Maps a [`LanguageId`] (or string alias) to its managed server family, if supported.
     pub fn from_language_id(lang: &str) -> Option<Self> {
@@ -41,6 +49,7 @@ impl ManagedLspServer {
             "cpp" | "c" | "c++" | "cc" | "cxx" => Some(Self::Cpp),
             "rust" | "rs" => Some(Self::Rust),
             "typescript" | "ts" | "tsx" | "javascript" | "js" | "jsx" => Some(Self::TypeScript),
+            "toml" => Some(Self::Toml),
             _ => None,
         }
     }
@@ -52,6 +61,7 @@ impl ManagedLspServer {
             Self::Cpp => "clangd",
             Self::Rust => "rust",
             Self::TypeScript => "typescript",
+            Self::Toml => "toml",
         }
     }
 
@@ -62,6 +72,7 @@ impl ManagedLspServer {
             Self::Cpp => "clangd",
             Self::Rust => "rust-analyzer",
             Self::TypeScript => "typescript-language-server",
+            Self::Toml => "taplo",
         }
     }
 
@@ -72,6 +83,7 @@ impl ManagedLspServer {
             Self::Cpp => &["clangd"],
             Self::Rust => &["rust-analyzer"],
             Self::TypeScript => &["typescript-language-server"],
+            Self::Toml => &["taplo"],
         }
     }
 
@@ -82,6 +94,7 @@ impl ManagedLspServer {
             Self::Cpp => "clangd",
             Self::Rust => "rust-analyzer",
             Self::TypeScript => "typescript-language-server",
+            Self::Toml => "taplo",
         }
     }
 }
@@ -258,6 +271,7 @@ impl LspInstaller {
             ManagedLspServer::TypeScript => install_typescript_server(&target_dir, on_progress),
             ManagedLspServer::Cpp => install_clangd_server(&target_dir, on_progress),
             ManagedLspServer::Rust => install_rust_analyzer_server(&target_dir, on_progress),
+            ManagedLspServer::Toml => install_taplo_server(&target_dir, on_progress),
         }?;
 
         let bin = self.find_managed_binary(server).or_else(|| {
@@ -357,6 +371,11 @@ fn managed_binary_candidates(dir: &Path, server: ManagedLspServer) -> Vec<PathBu
         }
         ManagedLspServer::Rust => {
             for name in exe_names("rust-analyzer") {
+                out.push(dir.join("bin").join(&name));
+            }
+        }
+        ManagedLspServer::Toml => {
+            for name in exe_names("taplo") {
                 out.push(dir.join("bin").join(&name));
             }
         }
@@ -708,6 +727,108 @@ fn rust_analyzer_asset_name() -> Result<&'static str, String> {
     )))]
     {
         Err("Unsupported OS/architecture for direct rust-analyzer download".to_string())
+    }
+}
+
+fn install_taplo_server(
+    target_dir: &Path,
+    on_progress: Option<&LspInstallProgressCallback>,
+) -> Result<(), String> {
+    if !binary_exists_on_path("curl") {
+        if binary_exists_on_path("cargo") {
+            let root = target_dir.to_string_lossy().into_owned();
+            emit_progress(
+                on_progress,
+                ManagedLspServer::Toml,
+                "Installing taplo-cli via cargo...",
+                Some(50),
+            );
+            return run_cmd(
+                "cargo",
+                &["install", "taplo-cli", "--locked", "--features", "lsp", "--root", &root],
+                Some(target_dir),
+            );
+        }
+        return Err("`curl` (or `cargo`) is required to install `taplo`".to_string());
+    }
+
+    let asset = taplo_asset_name()?;
+    let url = format!("https://github.com/tamasfe/taplo/releases/latest/download/{asset}");
+    let bin_dir = target_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("Failed to create `{}`: {e}", bin_dir.display()))?;
+
+    let gz_path = bin_dir.join(asset);
+    let gz_str = gz_path.to_string_lossy().into_owned();
+    emit_progress(
+        on_progress,
+        ManagedLspServer::Toml,
+        "Downloading taplo binary...",
+        Some(45),
+    );
+    run_cmd("curl", &["-fsSL", "-o", &gz_str, &url], Some(&bin_dir))?;
+
+    emit_progress(
+        on_progress,
+        ManagedLspServer::Toml,
+        "Decompressing taplo...",
+        Some(80),
+    );
+    let dest_bin = bin_dir.join(if cfg!(windows) { "taplo.exe" } else { "taplo" });
+    if binary_exists_on_path("gzip") {
+        run_cmd("gzip", &["-d", "-f", &gz_str], Some(&bin_dir))?;
+        let extracted = bin_dir.join(asset.trim_end_matches(".gz"));
+        if extracted.is_file() && extracted != dest_bin {
+            let _ = std::fs::rename(&extracted, &dest_bin);
+        }
+    } else if binary_exists_on_path("python3") {
+        let dest_str = dest_bin.to_string_lossy().into_owned();
+        run_cmd(
+            "python3",
+            &[
+                "-c",
+                "import gzip, shutil, sys; \
+                 src = gzip.open(sys.argv[1], 'rb'); \
+                 dst = open(sys.argv[2], 'wb'); \
+                 shutil.copyfileobj(src, dst); src.close(); dst.close()",
+                &gz_str,
+                &dest_str,
+            ],
+            Some(&bin_dir),
+        )?;
+        let _ = std::fs::remove_file(&gz_path);
+    } else {
+        return Err("No `gzip` or `python3` available to decompress taplo".to_string());
+    }
+    set_executable_bit(&dest_bin);
+    Ok(())
+}
+
+fn taplo_asset_name() -> Result<&'static str, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Ok("taplo-full-linux-x86_64.gz")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Ok("taplo-full-linux-aarch64.gz")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Ok("taplo-full-darwin-aarch64.gz")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Ok("taplo-full-darwin-x86_64.gz")
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+    )))]
+    {
+        Err("Unsupported OS/architecture for direct taplo download".to_string())
     }
 }
 

@@ -182,6 +182,26 @@ console.log(formatMetric(demo, 2));
 "#,
     },
     InRamFileSpec {
+        filename: "Cargo.toml",
+        badge: "TOML",
+        badge_color: "text-[#f472b6]",
+        language: Language::Toml,
+        language_id: "toml",
+        initial_cursor: (3, 12),
+        content: r#"[package]
+name = "demo-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+"#,
+    },
+    InRamFileSpec {
         filename: "settings.json",
         badge: "JSON",
         badge_color: "text-[#facc15]",

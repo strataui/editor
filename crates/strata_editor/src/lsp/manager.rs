@@ -78,6 +78,8 @@ struct ManagerInner {
     rust_config: Option<crate::lsp::RustAnalyzerConfig>,
     #[cfg(feature = "builtin-lsp-ts")]
     ts_config: Option<crate::lsp::TypeScriptLspConfig>,
+    #[cfg(feature = "builtin-lsp-toml")]
+    toml_config: Option<crate::lsp::TaploConfig>,
 }
 
 impl Drop for ManagerInner {
@@ -131,6 +133,8 @@ impl LanguageServerManager {
                 rust_config: None,
                 #[cfg(feature = "builtin-lsp-ts")]
                 ts_config: None,
+                #[cfg(feature = "builtin-lsp-toml")]
+                toml_config: None,
             })),
             registry,
         }
@@ -283,6 +287,12 @@ impl LanguageServerManager {
     #[cfg(feature = "builtin-lsp-ts")]
     pub fn with_typescript_config(self, config: crate::lsp::TypeScriptLspConfig) -> Self {
         self.inner.lock().unwrap().ts_config = Some(config);
+        self
+    }
+
+    #[cfg(feature = "builtin-lsp-toml")]
+    pub fn with_taplo_config(self, config: crate::lsp::TaploConfig) -> Self {
+        self.inner.lock().unwrap().toml_config = Some(config);
         self
     }
 
@@ -683,6 +693,58 @@ impl LanguageServerManager {
                             error,
                         },
                         crate::lsp::TYPESCRIPT_TRIGGER_SEQUENCES,
+                    ),
+                }
+            }
+            #[cfg(feature = "builtin-lsp-toml")]
+            "toml" => {
+                let mut cfg = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .toml_config
+                    .clone()
+                    .unwrap_or_else(|| crate::lsp::TaploConfig::new(&workspace_root));
+                if cfg.on_wakeup.is_none() {
+                    cfg.on_wakeup = on_wakeup;
+                }
+                if let Some(resolved) = resolve_bin(ManagedLspServer::Toml, &cfg.binary_path) {
+                    cfg.binary_path = resolved;
+                } else {
+                    if auto_install && installer.is_some() {
+                        self.install_server_async(ManagedLspServer::Toml);
+                        return (
+                            None,
+                            LanguageServerStatus::Installing {
+                                server: ManagedLspServer::Toml.display_name().to_string(),
+                                stage: "Downloading...".to_string(),
+                            },
+                            crate::lsp::TAPLO_TRIGGER_SEQUENCES,
+                        );
+                    }
+                    return (
+                        None,
+                        LanguageServerStatus::FallbackOnly {
+                            expected_binary: cfg.binary_path,
+                        },
+                        crate::lsp::TAPLO_TRIGGER_SEQUENCES,
+                    );
+                }
+                match cfg.start() {
+                    Ok(client) => (
+                        Some(client),
+                        LanguageServerStatus::Connected {
+                            binary: cfg.binary_path,
+                        },
+                        crate::lsp::TAPLO_TRIGGER_SEQUENCES,
+                    ),
+                    Err(error) => (
+                        None,
+                        LanguageServerStatus::Failed {
+                            binary: cfg.binary_path,
+                            error,
+                        },
+                        crate::lsp::TAPLO_TRIGGER_SEQUENCES,
                     ),
                 }
             }
