@@ -432,8 +432,8 @@ fn test_visible_2px_caret_cursor_text_and_pointer_events_none_spans() {
     let tree = handle.render_interactive(&CodeEditorOptions::default());
     let dbg = format!("{tree:?}");
     assert!(
-        dbg.contains("width: 2px;") && dbg.contains("margin-right: -2px;"),
-        "Carets must render as real 2px painted Divs with -2px zero-jitter margin"
+        dbg.contains("width: 2px;") && dbg.contains("absolute pointer-events-none z-20"),
+        "Carets must render as real 2px absolute-positioned zero-jitter overlay Divs"
     );
     assert!(
         dbg.contains("cursor-text"),

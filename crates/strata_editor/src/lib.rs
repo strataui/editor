@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod editor;
 pub mod history;
 pub mod ime;
+pub mod intelligence;
 pub mod language;
 #[cfg(feature = "builtin-lsp")]
 pub mod lsp;
@@ -55,6 +56,7 @@ pub use diagnostics::{DiagnosticCollection, DiagnosticCounts, DiagnosticSeverity
 pub use editor::{use_editor, EditorState};
 pub use history::{EditOperation, EditorTransaction, HistoryStack};
 pub use ime::{ImeComposition, ImeState};
+pub use intelligence::{EditorIntelligence, EditorIntelligenceBuilder};
 pub use language::{
     default_enclosing_scopes, default_matching_bracket, CodeAction, CodeActionProvider,
     ColorProvider, CompletionItem, CompletionItemKind, CompletionProvider, DefinitionProvider,
@@ -112,6 +114,7 @@ pub use widget::{
 };
 
 pub mod prelude {
+    pub use crate::intelligence::{EditorIntelligence, EditorIntelligenceBuilder};
     pub use crate::buffer::{
         byte_col_to_char_col, byte_col_to_utf16, char_col_to_byte_col, char_col_to_utf16,
         utf16_to_byte_col, utf16_to_char_col, LineBuffer, TextRope,

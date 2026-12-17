@@ -5,7 +5,7 @@
 //! auto-detects installed server binaries on `PATH`, and seamlessly falls back to the built-in
 //! pure-Rust [`LanguageRegistry`] providers whenever a language server binary is not installed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -67,6 +67,8 @@ struct ManagerInner {
     on_wakeup: Option<LspWakeupCallback>,
     auto_spawn_lsp: bool,
     auto_install: bool,
+    /// `None` = every built-in language server family is allowed; `Some(set)` = opt-in only.
+    enabled_families: Option<HashSet<String>>,
     installer: Option<LspInstaller>,
     slots: HashMap<String, ManagedSlot>,
     custom_factories: HashMap<String, (CustomServerFactory, &'static [&'static str])>,
@@ -80,6 +82,15 @@ struct ManagerInner {
     ts_config: Option<crate::lsp::TypeScriptLspConfig>,
     #[cfg(feature = "builtin-lsp-toml")]
     toml_config: Option<crate::lsp::TaploConfig>,
+}
+
+impl ManagerInner {
+    fn is_family_enabled(&self, family: &str) -> bool {
+        match &self.enabled_families {
+            None => true,
+            Some(set) => set.contains(family),
+        }
+    }
 }
 
 impl Drop for ManagerInner {
@@ -122,6 +133,7 @@ impl LanguageServerManager {
                 on_wakeup: None,
                 auto_spawn_lsp: true,
                 auto_install: false,
+                enabled_families: None,
                 installer: None,
                 slots: HashMap::new(),
                 custom_factories: HashMap::new(),
@@ -266,6 +278,70 @@ impl LanguageServerManager {
         self
     }
 
+    /// Restricts external language servers to the given languages (opt-in). Languages that are
+    /// not listed keep using the built-in pure-Rust syntax and IntelliSense providers.
+    pub fn with_enabled_languages<I, S>(self, langs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let set: HashSet<String> = langs
+            .into_iter()
+            .map(|l| Self::family_key(l.as_ref()).to_string())
+            .collect();
+        self.inner.lock().unwrap().enabled_families = Some(set);
+        self
+    }
+
+    /// Enables the external language server for `lang_id` at runtime.
+    pub fn enable_language(&self, lang_id: &str) {
+        let family = Self::family_key(lang_id).to_string();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(set) = guard.enabled_families.as_mut() {
+            set.insert(family.clone());
+        }
+        if matches!(
+            guard.slots.get(&family).map(|s| &s.status),
+            Some(LanguageServerStatus::BuiltinOnly | LanguageServerStatus::FallbackOnly { .. })
+        ) {
+            guard.slots.remove(&family);
+        }
+    }
+
+    /// Disables (and shuts down) the external language server for `lang_id`.
+    pub fn disable_language(&self, lang_id: &str) {
+        let family = Self::family_key(lang_id).to_string();
+        let mut guard = self.inner.lock().unwrap();
+        let set = guard.enabled_families.get_or_insert_with(|| {
+            ["cpp", "python", "rust", "typescript", "toml"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        });
+        set.remove(&family);
+        if let Some(mut slot) = guard.slots.remove(&family) {
+            if let Some(client) = slot.client.take() {
+                client.shutdown();
+            }
+        }
+    }
+
+    /// Whether an external language server may be used for `lang_id`.
+    pub fn is_language_enabled(&self, lang_id: &str) -> bool {
+        let family = Self::family_key(lang_id);
+        self.inner.lock().unwrap().is_family_enabled(family)
+    }
+
+    /// Directory where managed language-server binaries are cached, if configured.
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap()
+            .installer
+            .as_ref()
+            .map(|i| i.app_data_dir().to_path_buf())
+    }
+
     #[cfg(feature = "builtin-lsp-python")]
     pub fn with_python_config(self, config: crate::lsp::PythonLspConfig) -> Self {
         self.inner.lock().unwrap().python_config = Some(config);
@@ -339,7 +415,7 @@ impl LanguageServerManager {
             if let Some(slot) = guard.slots.get(&family) {
                 return (slot.client.clone(), slot.status.clone());
             }
-            if !guard.auto_spawn_lsp {
+            if !guard.auto_spawn_lsp || !guard.is_family_enabled(&family) {
                 return (None, LanguageServerStatus::BuiltinOnly);
             }
         }

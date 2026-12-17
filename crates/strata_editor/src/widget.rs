@@ -1232,7 +1232,13 @@ pub fn render_interactive_editor(
         ed.set_read_only(options.read_only);
         ed.set_line_height(options.line_height);
         ed.set_viewport_height(effective_vh);
-        ed.set_char_width((options.font_size * 0.60).max(5.5));
+        let measured_cw = measure_mono_prefix_width("MMMMMMMMMM", options.font_size) / 10.0;
+        let cw = if measured_cw.is_finite() && measured_cw > 2.0 {
+            measured_cw
+        } else {
+            (options.font_size * 0.60).max(5.5)
+        };
+        ed.set_char_width(cw);
         ed.set_diagnostics_debounce(
             options
                 .diagnostics_debounce_ms
@@ -1600,6 +1606,7 @@ pub fn render_interactive_editor(
             effective_lh,
             ed.render_whitespace(),
             ed.render_control_chars(),
+            options.font_size,
             options.caret_visible,
             &options.cursor_style,
         );
@@ -1694,10 +1701,30 @@ pub fn render_interactive_editor(
         for scope in &sticky_scopes {
             let jump_line = scope.line_idx;
             let h_jump = handle.clone();
+            let sticky_tokens = ed.tokenize_line(jump_line, scope.text.as_str());
+            let sticky_spans = build_themed_line_spans(
+                scope.text.as_str(),
+                &sticky_tokens,
+                &theme,
+                &[],
+                0,
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                effective_lh,
+                RenderWhitespace::None,
+                false,
+                options.font_size,
+                false,
+                &options.cursor_style,
+            );
             scope_rows.push(NodeBlueprint::element(
                 Tag::Div,
                 vec![
-                    "flex items-center w-full px-2 font-mono cursor-pointer whitespace-pre overflow-hidden shrink-0"
+                    "flex items-center w-full font-mono cursor-pointer whitespace-pre overflow-hidden shrink-0 hover:bg-white/5"
                         .to_string(),
                 ],
                 vec![
@@ -1718,15 +1745,23 @@ pub fn render_interactive_editor(
                 ],
                 vec![
                     NodeBlueprint::element(
-                        Tag::Span,
-                        vec!["w-12 text-right pr-3 select-none text-xs shrink-0".to_string()],
+                        Tag::Div,
+                        vec!["h-full flex items-center justify-end pr-4 select-none text-xs shrink-0 border-r".to_string()],
                         vec![Attribute::property(
                             "style",
-                            format!("color: {};", theme.gutter_fg),
+                            format!(
+                                "width: {:.0}px; background-color: {}; border-color: {}; color: {};",
+                                gutter_width, theme.gutter_bg, theme.border, theme.gutter_fg
+                            ),
                         )],
                         vec![NodeBlueprint::text((jump_line + 1).to_string())],
                     ),
-                    NodeBlueprint::text(scope.text.clone()),
+                    NodeBlueprint::element(
+                        Tag::Div,
+                        vec!["flex-1 min-w-0 h-full flex items-center pl-2.5 pr-4 whitespace-pre font-mono overflow-hidden relative".to_string()],
+                        Vec::new(),
+                        sticky_spans,
+                    ),
                 ],
             ));
         }
@@ -2395,6 +2430,25 @@ fn char_slice_to_str(s: &str, start_char: usize, end_char: usize) -> &str {
     }
 }
 
+/// Width in px of `prefix` laid out in the monospace face (no wrapping).
+fn measure_mono_prefix_width(prefix: &str, font_size: f32) -> f32 {
+    if prefix.is_empty() {
+        return 0.0;
+    }
+    let ifc = strata_layout::InlineFormattingContext::new();
+    let options = strata_layout::InlineLayoutOptions {
+        font_size,
+        line_height: Some(font_size),
+        max_width: None,
+        white_space: strata_layout::WhiteSpaceMode::Pre,
+        vertical_align: strata_layout::VerticalAlignment::Baseline,
+        is_monospace: true,
+        exclusion_space: None,
+        bfc_offset_y: 0.0,
+    };
+    ifc.layout_text(prefix, &options).total_width
+}
+
 fn make_code_span(text: String, style: Option<&str>) -> NodeBlueprint {
     let attrs = match style {
         Some(st) if !st.is_empty() => vec![Attribute::property("style", st.to_string())],
@@ -2402,42 +2456,39 @@ fn make_code_span(text: String, style: Option<&str>) -> NodeBlueprint {
     };
     NodeBlueprint::element(
         Tag::Span,
-        vec!["whitespace-pre shrink-0 pointer-events-none".to_string()],
+        vec!["relative z-10 whitespace-pre shrink-0 pointer-events-none".to_string()],
         attrs,
         vec![NodeBlueprint::text(text)],
     )
 }
 
-fn make_caret_anchor(
+fn make_caret_anchor_abs(
     col: usize,
+    left_px: f32,
     caret_color: &str,
     line_height: f32,
     caret_visible: bool,
     cursor_style: &str,
 ) -> NodeBlueprint {
     let caret_h = (line_height - 4.0).max(12.0);
+    let top_px = ((line_height - caret_h) * 0.5).max(0.0);
     let opacity = if caret_visible { "1" } else { "0" };
     let style = match cursor_style {
         "block" => format!(
-            "width: 8px; height: {:.1}px; margin-right: -8px; background-color: {}; opacity: {};",
-            caret_h,
-            caret_color,
+            "left: {left_px:.2}px; top: {top_px:.2}px; width: 8px; height: {caret_h:.1}px; background-color: {caret_color}; opacity: {};",
             if caret_visible { "0.65" } else { "0" }
         ),
         "underline" => format!(
-            "width: 8px; height: 2px; margin-top: {:.1}px; margin-right: -8px; background-color: {}; opacity: {};",
-            (caret_h - 2.0).max(8.0),
-            caret_color,
-            opacity
+            "left: {left_px:.2}px; top: {:.2}px; width: 8px; height: 2px; background-color: {caret_color}; opacity: {opacity};",
+            top_px + caret_h - 2.0
         ),
         _ => format!(
-            "width: 2px; height: {:.1}px; margin-right: -2px; background-color: {}; opacity: {};",
-            caret_h, caret_color, opacity
+            "left: {left_px:.2}px; top: {top_px:.2}px; width: 2px; height: {caret_h:.1}px; background-color: {caret_color}; opacity: {opacity};"
         ),
     };
     NodeBlueprint::element(
         Tag::Div,
-        vec!["inline-block shrink-0 pointer-events-none z-10".to_string()],
+        vec!["absolute pointer-events-none z-20".to_string()],
         vec![
             Attribute::property("data-editor-caret-anchor", col.to_string()),
             Attribute::property("data-editor-caret-col", col.to_string()),
@@ -2520,8 +2571,10 @@ fn transform_display_chars(
                 RenderWhitespace::None => false,
                 RenderWhitespace::All => true,
                 RenderWhitespace::Trailing => col >= trailing_ws_start,
+                // Never swap glyphs on selection: advances must stay identical.
                 RenderWhitespace::Selection => {
-                    selections.iter().any(|&(s, e)| col >= s && col < e)
+                    let _ = selections;
+                    false
                 }
                 RenderWhitespace::Boundary => {
                     col < leading_ws_end
@@ -2566,6 +2619,7 @@ fn build_themed_line_spans(
     line_height: f32,
     render_whitespace: RenderWhitespace,
     render_control_chars: bool,
+    font_size: f32,
     caret_visible: bool,
     cursor_style: &str,
 ) -> Vec<NodeBlueprint> {
@@ -2583,29 +2637,6 @@ fn build_themed_line_spans(
 
     let decorate_style = |base: String, char_start: usize, char_end: usize| -> String {
         let mut style = base;
-        if let Some((idx, _)) = search_matches
-            .iter()
-            .find(|(_, m)| char_start < m.end.col && char_end > m.start.col)
-        {
-            let bg = if *idx == active_search_idx {
-                &theme.find_active_bg
-            } else {
-                &theme.find_match_bg
-            };
-            style.push_str(&format!(" background-color: {}; border-radius: 2px;", bg));
-        } else if selections
-            .iter()
-            .any(|&(s, e)| char_start < e && char_end > s)
-        {
-            style.push_str(&format!(" background-color: {};", theme.selection_bg));
-        } else if let Some(b_col) = matching_bracket_col {
-            if b_col >= char_start && b_col < char_end {
-                style.push_str(&format!(
-                    " background-color: {}; border-radius: 2px;",
-                    theme.bracket_match_bg
-                ));
-            }
-        }
         if let Some(sev) = line_diag_spans
             .iter()
             .filter(|&&(ds, de, _)| char_start < de && char_end > ds)
@@ -2676,21 +2707,9 @@ fn build_themed_line_spans(
     // 1b. Split base runs at exact selection, search match, diagnostic, and matching-bracket column
     //     boundaries so partial-word highlights and LSP squiggles align to exact characters.
     let mut split_cols: Vec<usize> = Vec::new();
-    for &(s, e) in selections {
-        split_cols.push(s.min(line_chars));
-        split_cols.push(e.min(line_chars));
-    }
-    for &(_, m) in search_matches {
-        split_cols.push(m.start.col.min(line_chars));
-        split_cols.push(m.end.col.min(line_chars));
-    }
     for &(ds, de, _) in line_diag_spans {
         split_cols.push(ds.min(line_chars));
         split_cols.push(de.min(line_chars));
-    }
-    if let Some(b_col) = matching_bracket_col {
-        split_cols.push(b_col.min(line_chars));
-        split_cols.push((b_col + 1).min(line_chars));
     }
     split_cols.sort_unstable();
     split_cols.dedup();
@@ -2731,7 +2750,6 @@ fn build_themed_line_spans(
     enum InlinePoint<'a> {
         Swatch(&'a DetectedColor),
         Inlay(&'a InlayHint),
-        Caret(usize),
     }
 
     let mut points: Vec<(usize, u8, InlinePoint<'_>)> = Vec::with_capacity(
@@ -2746,25 +2764,75 @@ fn build_themed_line_spans(
     let mut clamped_carets: Vec<usize> = carets.iter().map(|&c| c.min(line_chars)).collect();
     clamped_carets.sort_unstable();
     clamped_carets.dedup();
-    for c in clamped_carets {
-        points.push((c, 2, InlinePoint::Caret(c)));
-    }
     points.sort_by_key(|&(col, order, _)| (col, order));
 
     let emit_point = |nodes: &mut Vec<NodeBlueprint>, pt: InlinePoint<'_>| match pt {
         InlinePoint::Swatch(sw) => nodes.push(make_color_swatch(sw)),
         InlinePoint::Inlay(hint) => nodes.push(make_inlay_hint(hint, theme)),
-        InlinePoint::Caret(col) => nodes.push(make_caret_anchor(
-            col,
-            &theme.caret,
-            line_height,
-            caret_visible,
-            cursor_style,
-        )),
     };
 
     let mut nodes = Vec::with_capacity(runs.len() + points.len() * 2);
     let mut pt_idx = 0usize;
+    let pad_left = 10.0_f32;
+    let overlay = |attr: &str, val: String, x0: f32, x1: f32, bg: &str| {
+        NodeBlueprint::element(
+            Tag::Div,
+            vec!["absolute top-0 bottom-0 pointer-events-none z-0".to_string()],
+            vec![
+                Attribute::property(attr.to_string(), val),
+                Attribute::property(
+                    "style",
+                    format!(
+                        "left: {x0:.2}px; width: {:.2}px; background-color: {bg}; border-radius: 2px;",
+                        (x1 - x0).max(0.0)
+                    ),
+                ),
+            ],
+            Vec::new(),
+        )
+    };
+    for &(idx, m) in search_matches {
+        let (s_col, e_col) = (m.start.col.min(line_chars), m.end.col.min(line_chars));
+        if e_col <= s_col {
+            continue;
+        }
+        let bg = if idx == active_search_idx { &theme.find_active_bg } else { &theme.find_match_bg };
+        let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
+        let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
+        nodes.push(overlay("data-editor-search-match", format!("{s_col}-{e_col}"), x0, x1, bg));
+    }
+    if let Some(b_col) = matching_bracket_col {
+        if b_col < line_chars {
+            let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, b_col), font_size);
+            let x1 = pad_left
+                + measure_mono_prefix_width(char_slice_to_str(line_text, 0, (b_col + 1).min(line_chars)), font_size);
+            nodes.push(overlay("data-editor-bracket-match", b_col.to_string(), x0, x1, &theme.bracket_match_bg));
+        }
+    }
+    for &(s_col, e_col) in selections {
+        let (s_col, e_col) = (s_col.min(line_chars), e_col.min(line_chars));
+        if e_col <= s_col {
+            continue;
+        }
+        let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
+        let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
+        nodes.push(NodeBlueprint::element(
+            Tag::Div,
+            vec!["absolute top-0 bottom-0 pointer-events-none z-0".to_string()],
+            vec![
+                Attribute::property("data-editor-selection", format!("{s_col}-{e_col}")),
+                Attribute::property(
+                    "style",
+                    format!(
+                        "left: {x0:.2}px; width: {:.2}px; background-color: {};",
+                        (x1 - x0).max(0.0),
+                        theme.selection_bg
+                    ),
+                ),
+            ],
+            Vec::new(),
+        ));
+    }
 
     for (r_start, r_end, text, style) in runs {
         while pt_idx < points.len() && points[pt_idx].0 <= r_start {
@@ -2833,6 +2901,18 @@ fn build_themed_line_spans(
     while pt_idx < points.len() {
         emit_point(&mut nodes, points[pt_idx].2);
         pt_idx += 1;
+    }
+
+    for c in clamped_carets {
+        let left_px = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, c), font_size);
+        nodes.push(make_caret_anchor_abs(
+            c,
+            left_px,
+            &theme.caret,
+            line_height,
+            caret_visible,
+            cursor_style,
+        ));
     }
 
     nodes
@@ -3341,4 +3421,115 @@ fn build_status_bar(ed: &CodeEditor, theme: &EditorTheme) -> NodeBlueprint {
             ),
         ],
     )
+}
+
+#[cfg(test)]
+mod selection_stability_tests {
+    use super::*;
+
+    fn all_text(nodes: &[NodeBlueprint]) -> String {
+        fn walk(n: &NodeBlueprint, out: &mut String) {
+            match n {
+                NodeBlueprint::Text(s) => out.push_str(s),
+                NodeBlueprint::Element { children, .. } => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for n in nodes {
+            walk(n, &mut out);
+        }
+        out
+    }
+
+    fn has_attr(nodes: &[NodeBlueprint], key: &str) -> bool {
+        fn walk(n: &NodeBlueprint, key: &str) -> bool {
+            if let NodeBlueprint::Element { attributes, children, .. } = n {
+                for a in attributes {
+                    if let Attribute::Property { key: k, .. } = a {
+                        if k == key {
+                            return true;
+                        }
+                    }
+                }
+                return children.iter().any(|c| walk(c, key));
+            }
+            false
+        }
+        nodes.iter().any(|n| walk(n, key))
+    }
+
+    fn build(sel: &[(usize, usize)], carets: &[usize]) -> Vec<NodeBlueprint> {
+        build_themed_line_spans(
+            "let value = 42;  ",
+            &[],
+            &EditorTheme::default(),
+            &[],
+            0,
+            sel,
+            None,
+            carets,
+            &[],
+            &[],
+            &[],
+            22.0,
+            RenderWhitespace::Selection,
+            false,
+            13.0,
+            true,
+            "line",
+        )
+    }
+
+    #[test]
+    fn matching_bracket_never_splits_or_shifts_text_spans() {
+        let build_b = |b: Option<usize>| {
+            build_themed_line_spans(
+                "foo(bar) baz", &[], &EditorTheme::default(), &[], 0, &[], b, &[],
+                &[], &[], &[], 22.0, RenderWhitespace::Selection, false, 13.0, true, "line",
+            )
+        };
+        let (a, b) = (build_b(None), build_b(Some(3)));
+        assert_eq!(all_text(&a), all_text(&b));
+        assert_eq!(a.len() + 1, b.len());
+        assert!(has_attr(&b, "data-editor-bracket-match"));
+        assert!(!has_attr(&a, "data-editor-bracket-match"));
+    }
+
+    #[test]
+    fn selection_and_caret_never_change_rendered_text() {
+        let plain = build(&[], &[0]);
+        let selected = build(&[(4, 9)], &[9]);
+        assert_eq!(all_text(&plain), all_text(&selected));
+        assert_eq!(all_text(&selected), "let value = 42;  ");
+        assert!(has_attr(&selected, "data-editor-selection"));
+        assert!(has_attr(&selected, "data-editor-caret-col"));
+        assert!(!has_attr(&plain, "data-editor-selection"));
+    }
+}
+
+#[cfg(test)]
+mod sticky_highlight_tests {
+    use super::*;
+
+    #[test]
+    fn sticky_rows_are_syntax_colored() {
+        let src = "fn outer() {\n    let a = 1;\n}\n";
+        let handle = CodeEditorHandle::new(src, Language::Rust);
+        handle.with_editor_mut(|ed| {
+            ed.decorations_mut().set_sticky_scopes(vec![crate::language::StickyScope {
+                line_idx: 0,
+                text: "fn outer() {".to_string(),
+                depth: 0,
+            }]);
+        });
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+        let dbg = format!("{tree:?}");
+        let idx = dbg.find("data-sticky-line").expect("sticky row");
+        assert!(dbg[idx..].contains("color: "), "sticky row must carry token colors");
+    }
 }
