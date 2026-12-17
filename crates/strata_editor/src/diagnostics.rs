@@ -182,6 +182,19 @@ impl DiagnosticCollection {
     }
 
     /// Returns all diagnostics overlapping `line`.
+    pub fn len(&self) -> usize {
+        self.external_diagnostics.len()
+            + if self.include_syntax_diagnostics {
+                self.syntax_diagnostics.len()
+            } else {
+                0
+            }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn diagnostics_on_line(&self, line: usize) -> Vec<&EditorDiagnostic> {
         self.iter().filter(|d| d.covers_line(line)).collect()
     }

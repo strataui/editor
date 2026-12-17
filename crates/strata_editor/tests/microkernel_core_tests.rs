@@ -687,3 +687,19 @@ fn test_vscode_coding_keybindings_multicursor_paste_emmet_and_whitespace() {
     assert!(contains_text(&rendered, "··a·b··"));
 }
 
+
+#[test]
+fn test_pointer_drag_reports_change_only_when_selection_or_scroll_moves() {
+    let mut ed = CodeEditor::new_raw("one two three\nfour five six");
+    ed.set_char_width(8.0);
+    ed.set_line_height(22.0);
+    ed.set_viewport_height(66.0);
+    let gutter = 80.0;
+    // Not dragging yet: never reports a change.
+    assert!(!ed.handle_pointer_drag(gutter + 40.0, 5.0, gutter));
+    ed.handle_pointer_down_ex(gutter + 8.0, 5.0, 1, false, false, false, 0, gutter);
+    assert!(ed.handle_pointer_drag(gutter + 40.0, 5.0, gutter));
+    // Same cell again: nothing changed.
+    assert!(!ed.handle_pointer_drag(gutter + 41.0, 5.0, gutter));
+    assert!(ed.handle_pointer_drag(gutter + 80.0, 5.0, gutter));
+}

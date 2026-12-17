@@ -320,6 +320,18 @@ impl DecorationStore {
     }
 
     /// Returns all gutter markers on `line`.
+    pub fn has_gutter_markers(&self) -> bool {
+        self.gutter_by_source.values().any(|v| !v.is_empty())
+    }
+
+    pub fn has_color_swatches(&self) -> bool {
+        self.colors_by_source.values().any(|v| !v.is_empty())
+    }
+
+    pub fn has_inlay_hints(&self) -> bool {
+        self.inlay_by_source.values().any(|v| !v.is_empty())
+    }
+
     pub fn gutter_markers_on_line(&self, line: usize) -> Vec<&GutterMarker> {
         let mut out = Vec::new();
         for markers in self.gutter_by_source.values() {

@@ -201,7 +201,14 @@ pub struct CodeEditor {
     pending_intelligence_requests: Vec<EditorIntelligenceRequest>,
     folded_lines: Vec<usize>,
     cached_folds: Vec<FoldRange>,
+    cached_fold_starts: std::collections::HashSet<usize>,
     folds_valid: bool,
+    line_token_cache: std::cell::RefCell<(
+        u64,
+        std::collections::HashMap<usize, std::sync::Arc<[SyntaxToken]>>,
+    )>,
+    sticky_scope_cache: std::cell::RefCell<Option<(u64, usize, Vec<StickyScope>)>>,
+    bracket_cache: std::cell::RefCell<Option<(u64, Position, Option<Position>)>>,
     ime: ImeComposition,
     tab_size: usize,
     insert_spaces: bool,
@@ -246,7 +253,11 @@ impl Clone for CodeEditor {
             pending_intelligence_requests: self.pending_intelligence_requests.clone(),
             folded_lines: self.folded_lines.clone(),
             cached_folds: self.cached_folds.clone(),
+            cached_fold_starts: self.cached_fold_starts.clone(),
             folds_valid: self.folds_valid,
+            line_token_cache: std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new())),
+            sticky_scope_cache: std::cell::RefCell::new(None),
+            bracket_cache: std::cell::RefCell::new(None),
             ime: self.ime.clone(),
             tab_size: self.tab_size,
             insert_spaces: self.insert_spaces,
@@ -324,7 +335,11 @@ impl CodeEditor {
             pending_intelligence_requests: Vec::new(),
             folded_lines: Vec::new(),
             cached_folds: Vec::new(),
+            cached_fold_starts: std::collections::HashSet::new(),
             folds_valid: false,
+            line_token_cache: std::cell::RefCell::new((u64::MAX, std::collections::HashMap::new())),
+            sticky_scope_cache: std::cell::RefCell::new(None),
+            bracket_cache: std::cell::RefCell::new(None),
             ime: ImeComposition::new(),
             tab_size,
             insert_spaces: true,
@@ -514,6 +529,11 @@ impl CodeEditor {
         self.language_config = config;
         self.syntax_provider = provider;
         self.folded_lines.clear();
+        self.cached_fold_starts.clear();
+        self.line_token_cache.borrow_mut().1.clear();
+        self.line_token_cache.borrow_mut().0 = u64::MAX;
+        *self.sticky_scope_cache.borrow_mut() = None;
+        *self.bracket_cache.borrow_mut() = None;
         self.on_buffer_mutated();
     }
 
@@ -547,17 +567,53 @@ impl CodeEditor {
         self.syntax_provider.tokenize_line(line_idx, line_text)
     }
 
-    /// Returns the matching bracket position for `pos`, if any.
+    /// Returns syntax tokens for `line_idx` as a zero-copy `Arc<[SyntaxToken]>`, cached per
+    /// `edit_revision` so repeated renders (scrolling, selection, caret moves) never re-tokenize
+    /// or clone token vectors.
+    pub fn tokenize_line_cached(
+        &self,
+        line_idx: usize,
+        line_text: &str,
+    ) -> std::sync::Arc<[SyntaxToken]> {
+        if let Ok(mut cache) = self.line_token_cache.try_borrow_mut() {
+            if cache.0 != self.edit_revision {
+                cache.1.clear();
+                cache.0 = self.edit_revision;
+            }
+            if let Some(tokens) = cache.1.get(&line_idx) {
+                return std::sync::Arc::clone(tokens);
+            }
+            let tokens: std::sync::Arc<[SyntaxToken]> =
+                self.syntax_provider.tokenize_line(line_idx, line_text).into();
+            cache.1.insert(line_idx, std::sync::Arc::clone(&tokens));
+            return tokens;
+        }
+        self.syntax_provider.tokenize_line(line_idx, line_text).into()
+    }
+
+    /// Returns the matching bracket position for `pos`, if any (cached per `(edit_revision, pos)`).
     pub fn matching_bracket(&self, pos: Position) -> Option<Position> {
-        self.syntax_provider
+        if let Ok(cache) = self.bracket_cache.try_borrow() {
+            if let Some((rev, cached_pos, res)) = *cache {
+                if rev == self.edit_revision && cached_pos == pos {
+                    return res;
+                }
+            }
+        }
+        let res = self
+            .syntax_provider
             .matching_bracket(&self.buffer, pos)
-            .map(|(_, mate)| mate)
+            .map(|(_, mate)| mate);
+        if let Ok(mut cache) = self.bracket_cache.try_borrow_mut() {
+            *cache = Some((self.edit_revision, pos, res));
+        }
+        res
     }
 
     /// Returns the pinned Sticky Scroll scopes for the current top scroll line.
     ///
     /// Uses plugin-provided sticky scopes if present; otherwise queries the active
-    /// [`SyntaxProvider::enclosing_scopes`] automatically.
+    /// [`SyntaxProvider::enclosing_scopes`] automatically (cached per `(edit_revision, logical_top)`).
     pub fn enclosing_scopes_at_scroll(&self) -> Vec<StickyScope> {
         if !self.decorations.sticky_scroll_enabled() {
             return Vec::new();
@@ -574,8 +630,20 @@ impl CodeEditor {
         if logical_top == 0 {
             return Vec::new();
         }
-        self.syntax_provider
-            .enclosing_scopes(&self.buffer, logical_top)
+        if let Ok(cache) = self.sticky_scope_cache.try_borrow() {
+            if let Some((rev, top, ref scopes)) = *cache {
+                if rev == self.edit_revision && top == logical_top {
+                    return scopes.clone();
+                }
+            }
+        }
+        let scopes = self
+            .syntax_provider
+            .enclosing_scopes(&self.buffer, logical_top);
+        if let Ok(mut cache) = self.sticky_scope_cache.try_borrow_mut() {
+            *cache = Some((self.edit_revision, logical_top, scopes.clone()));
+        }
+        scopes
     }
 
     /// Accesses the plugin-isolated [`DecorationStore`] (gutter markers, breakpoints, colors,
@@ -1923,13 +1991,29 @@ impl CodeEditor {
     pub fn ensure_folds_cached(&mut self) -> &[FoldRange] {
         if !self.folds_valid {
             self.cached_folds = self.syntax_provider.fold_ranges(&self.buffer);
+            self.cached_fold_starts.clear();
+            for f in &self.cached_folds {
+                if f.end_line > f.start_line {
+                    self.cached_fold_starts.insert(f.start_line);
+                }
+            }
             self.folds_valid = true;
             // Prune stale folded line indices that no longer correspond to a fold start.
-            self.folded_lines.retain(|&line| {
-                self.cached_folds.iter().any(|f| f.start_line == line)
-            });
+            self.folded_lines
+                .retain(|line| self.cached_fold_starts.contains(line));
         }
         &self.cached_folds
+    }
+
+    /// O(1) check whether `line` begins a foldable region.
+    pub fn is_fold_start(&self, line: usize) -> bool {
+        if self.folds_valid {
+            self.cached_fold_starts.contains(&line)
+        } else {
+            self.fold_ranges()
+                .iter()
+                .any(|f| f.start_line == line && f.end_line > f.start_line)
+        }
     }
 
     /// Returns all structural fold ranges for the current document (using cache when valid).
@@ -2001,6 +2085,29 @@ impl CodeEditor {
 
     /// Returns the ordered list of visible 0-indexed logical line numbers after skipping
     /// lines concealed inside collapsed fold regions.
+    /// O(1) count of visible (unfolded) lines when no folds are collapsed.
+    pub fn visible_line_count(&self) -> usize {
+        if self.folded_lines.is_empty() {
+            return self.buffer.line_count();
+        }
+        self.visible_logical_lines().len()
+    }
+
+    /// Returns only the visible logical line indices in `[start_row..end_row]` without allocating
+    /// a full-document `Vec<usize>` when no folds are collapsed.
+    pub fn visible_logical_slice(&self, start_row: usize, end_row: usize) -> Vec<usize> {
+        if self.folded_lines.is_empty() {
+            let total = self.buffer.line_count();
+            let s = start_row.min(total);
+            let e = end_row.min(total);
+            return (s..e).collect();
+        }
+        let all = self.visible_logical_lines();
+        let s = start_row.min(all.len());
+        let e = end_row.min(all.len());
+        all[s..e].to_vec()
+    }
+
     pub fn visible_logical_lines(&self) -> Vec<usize> {
         let total = self.buffer.line_count();
         if self.folded_lines.is_empty() {
@@ -3567,10 +3674,20 @@ impl CodeEditor {
 
     /// Extends the active selection while dragging the pointer according to `self.drag_mode`
     /// (`Char`, `Word`, `Line`, or rectangular `Column`), with viewport-edge auto-scrolling.
-    pub fn handle_pointer_drag(&mut self, rel_x: f32, rel_y: f32, gutter_width: f32) {
+    ///
+    /// Returns `true` only when the selection or scroll position actually changed, so callers
+    /// can skip a repaint for sub-cell pointer movement.
+    pub fn handle_pointer_drag(&mut self, rel_x: f32, rel_y: f32, gutter_width: f32) -> bool {
         if !self.is_pointer_dragging {
-            return;
+            return false;
         }
+        let prev_scroll = self.scroll_top;
+        let prev_sels = self.cursors.all().to_vec();
+        self.apply_pointer_drag(rel_x, rel_y, gutter_width);
+        (self.scroll_top - prev_scroll).abs() > f32::EPSILON || self.cursors.all() != prev_sels.as_slice()
+    }
+
+    fn apply_pointer_drag(&mut self, rel_x: f32, rel_y: f32, gutter_width: f32) {
         // Auto-scroll smoothly when dragging above or below viewport bounds.
         if rel_y < 0.0 {
             self.scroll_by(-(-rel_y).min(self.line_height * 2.0));

@@ -1232,7 +1232,7 @@ pub fn render_interactive_editor(
         ed.set_read_only(options.read_only);
         ed.set_line_height(options.line_height);
         ed.set_viewport_height(effective_vh);
-        let measured_cw = measure_mono_prefix_width("MMMMMMMMMM", options.font_size) / 10.0;
+        let measured_cw = cached_mono_char_width(options.font_size);
         let cw = if measured_cw.is_finite() && measured_cw > 2.0 {
             measured_cw
         } else {
@@ -1255,41 +1255,62 @@ pub fn render_interactive_editor(
     let scroll_top = ed.scroll_top();
     let gutter_width = compute_gutter_width(options);
 
-    let visible_lines = ed.visible_logical_lines();
-    let total_visible = visible_lines.len().max(1);
+    let total_visible = ed.visible_line_count().max(1);
     let first_visible = (scroll_top / effective_lh).floor() as usize;
     let visible_count = (effective_vh / effective_lh).ceil() as usize;
     let start_idx = first_visible.saturating_sub(2).min(total_visible);
     let end_idx = (first_visible + visible_count + 6).min(total_visible);
+    let visible_slice = ed.visible_logical_slice(start_idx, end_idx);
     let slice_offset_y = -(scroll_top - (start_idx as f32 * effective_lh));
 
     let primary_pos = ed.cursors().primary().focus;
     let matching_bracket = ed.matching_bracket(primary_pos);
-    let all_folds = ed.fold_ranges();
     let active_search_idx = ed.search().active_match_index;
     let active_debug_line = ed.decorations().active_debug_line();
+    let has_diags = !ed.diagnostics().is_empty();
+    let has_gutter = ed.decorations().has_gutter_markers();
+    let has_swatches = ed.decorations().has_color_swatches();
+    let has_inlays = ed.decorations().has_inlay_hints();
     let sticky_scopes = if options.show_sticky_scroll {
         ed.enclosing_scopes_at_scroll()
     } else {
         Vec::new()
     };
 
-    let mut row_nodes = Vec::with_capacity(end_idx.saturating_sub(start_idx));
+    let mut row_nodes = Vec::with_capacity(visible_slice.len());
 
-    for &logical_line in &visible_lines[start_idx..end_idx] {
+    for &logical_line in &visible_slice {
         let Some(line_str) = ed.buffer().line(logical_line) else {
             continue;
         };
         let is_active_line = logical_line == primary_pos.line;
         let is_debug_line = active_debug_line == Some(logical_line);
-        let line_diag_sev = ed.diagnostics().max_severity_on_line(logical_line);
-        let line_diags = ed.diagnostics().diagnostics_on_line(logical_line);
-        let gutter_markers = ed.decorations().gutter_markers_on_line(logical_line);
-        let color_swatches = ed.decorations().color_swatches_on_line(logical_line);
-        let inlay_hints = ed.decorations().inlay_hints_on_line(logical_line);
-        let is_fold_start = all_folds
-            .iter()
-            .any(|f| f.start_line == logical_line && f.end_line > f.start_line);
+        let line_diag_sev = if has_diags {
+            ed.diagnostics().max_severity_on_line(logical_line)
+        } else {
+            None
+        };
+        let line_diags = if has_diags && line_diag_sev.is_some() {
+            ed.diagnostics().diagnostics_on_line(logical_line)
+        } else {
+            Vec::new()
+        };
+        let gutter_markers = if has_gutter {
+            ed.decorations().gutter_markers_on_line(logical_line)
+        } else {
+            Vec::new()
+        };
+        let color_swatches = if has_swatches {
+            ed.decorations().color_swatches_on_line(logical_line)
+        } else {
+            Vec::new()
+        };
+        let inlay_hints = if has_inlays {
+            ed.decorations().inlay_hints_on_line(logical_line)
+        } else {
+            Vec::new()
+        };
+        let is_fold_start = ed.is_fold_start(logical_line);
         let hidden_count = ed.folded_hidden_count(logical_line);
 
         let mut row_children = Vec::with_capacity(4);
@@ -1534,7 +1555,7 @@ pub fn render_interactive_editor(
 
         // 2. Syntax-colored code content with search matches, bracket match, carets,
         //    inline color swatches, inlay hints, diagnostics, and fold badge
-        let tokens = ed.tokenize_line(logical_line, line_str);
+        let tokens = ed.tokenize_line_cached(logical_line, line_str);
         let search_matches = if ed.search().is_open {
             ed.search().matches_on_line(logical_line)
         } else {
@@ -1701,7 +1722,7 @@ pub fn render_interactive_editor(
         for scope in &sticky_scopes {
             let jump_line = scope.line_idx;
             let h_jump = handle.clone();
-            let sticky_tokens = ed.tokenize_line(jump_line, scope.text.as_str());
+            let sticky_tokens = ed.tokenize_line_cached(jump_line, scope.text.as_str());
             let sticky_spans = build_themed_line_spans(
                 scope.text.as_str(),
                 &sticky_tokens,
@@ -2159,13 +2180,17 @@ pub fn render_interactive_editor(
         }),
         Attribute::event_listener(EventType::MouseMove, move |e: Event| {
             if e.buttons & 1 != 0 {
-                h_move.with_editor_mut(|editor| {
+                let changed = {
+                    let mut editor = h_move.inner.borrow_mut();
                     editor.handle_pointer_drag(
                         e.offset_x as f32,
                         e.offset_y as f32,
                         code_left_offset,
-                    );
-                });
+                    )
+                };
+                if changed {
+                    h_move.notify();
+                }
             }
         }),
         Attribute::event_listener(EventType::MouseUp, move |e: Event| {
@@ -2430,10 +2455,53 @@ fn char_slice_to_str(s: &str, start_char: usize, end_char: usize) -> &str {
     }
 }
 
+/// Cached monospace character width in pixels keyed by `font_size.to_bits()`.
+fn cached_mono_char_width(font_size: f32) -> f32 {
+    thread_local! {
+        static MONO_CW_CACHE: RefCell<[(u32, f32); 8]> = const { RefCell::new([(0, 0.0); 8]) };
+        static MONO_CW_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let key = font_size.to_bits();
+    if let Some(hit) = MONO_CW_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|&&(k, w)| k == key && w > 0.0)
+            .map(|&(_, w)| w)
+    }) {
+        return hit;
+    }
+    let ifc = strata_layout::InlineFormattingContext::new();
+    let options = strata_layout::InlineLayoutOptions {
+        font_size,
+        line_height: Some(font_size),
+        max_width: None,
+        white_space: strata_layout::WhiteSpaceMode::Pre,
+        vertical_align: strata_layout::VerticalAlignment::Baseline,
+        is_monospace: true,
+        exclusion_space: None,
+        bfc_offset_y: 0.0,
+    };
+    let cw = ifc.layout_text("MMMMMMMMMM", &options).total_width / 10.0;
+    if cw.is_finite() && cw > 0.0 {
+        MONO_CW_CACHE.with(|c| {
+            let idx = MONO_CW_NEXT.with(|n| {
+                let i = n.get();
+                n.set((i + 1) % 8);
+                i
+            });
+            c.borrow_mut()[idx] = (key, cw);
+        });
+    }
+    cw
+}
+
 /// Width in px of `prefix` laid out in the monospace face (no wrapping).
 fn measure_mono_prefix_width(prefix: &str, font_size: f32) -> f32 {
     if prefix.is_empty() {
         return 0.0;
+    }
+    if prefix.is_ascii() && !prefix.as_bytes().contains(&b'\t') {
+        return prefix.len() as f32 * cached_mono_char_width(font_size);
     }
     let ifc = strata_layout::InlineFormattingContext::new();
     let options = strata_layout::InlineLayoutOptions {
@@ -2456,7 +2524,7 @@ fn make_code_span(text: String, style: Option<&str>) -> NodeBlueprint {
     };
     NodeBlueprint::element(
         Tag::Span,
-        vec!["relative z-10 whitespace-pre shrink-0 pointer-events-none".to_string()],
+        vec!["whitespace-pre shrink-0 pointer-events-none".to_string()],
         attrs,
         vec![NodeBlueprint::text(text)],
     )
@@ -2623,17 +2691,39 @@ fn build_themed_line_spans(
     caret_visible: bool,
     cursor_style: &str,
 ) -> Vec<NodeBlueprint> {
-    let line_char_vec: Vec<char> = line_text.chars().collect();
-    let line_chars = line_char_vec.len();
-    let leading_ws_end = line_char_vec
-        .iter()
-        .take_while(|c| **c == ' ' || **c == '\t')
-        .count();
-    let trailing_ws_start = line_char_vec
-        .iter()
-        .rposition(|c| *c != ' ' && *c != '\t')
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let needs_char_vec = matches!(
+        render_whitespace,
+        RenderWhitespace::All | RenderWhitespace::Trailing | RenderWhitespace::Boundary
+    ) || render_control_chars;
+    let line_char_vec: Vec<char> = if needs_char_vec {
+        line_text.chars().collect()
+    } else {
+        Vec::new()
+    };
+    let line_chars = if needs_char_vec {
+        line_char_vec.len()
+    } else if line_text.is_ascii() {
+        line_text.len()
+    } else {
+        line_text.chars().count()
+    };
+    let leading_ws_end = if needs_char_vec {
+        line_char_vec
+            .iter()
+            .take_while(|c| **c == ' ' || **c == '\t')
+            .count()
+    } else {
+        0
+    };
+    let trailing_ws_start = if needs_char_vec {
+        line_char_vec
+            .iter()
+            .rposition(|c| *c != ' ' && *c != '\t')
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     let decorate_style = |base: String, char_start: usize, char_end: usize| -> String {
         let mut style = base;
@@ -2772,6 +2862,7 @@ fn build_themed_line_spans(
     };
 
     let mut nodes = Vec::with_capacity(runs.len() + points.len() * 2);
+    let mut overlays: Vec<NodeBlueprint> = Vec::new();
     let mut pt_idx = 0usize;
     let pad_left = 10.0_f32;
     let overlay = |attr: &str, val: String, x0: f32, x1: f32, bg: &str| {
@@ -2799,14 +2890,14 @@ fn build_themed_line_spans(
         let bg = if idx == active_search_idx { &theme.find_active_bg } else { &theme.find_match_bg };
         let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
         let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
-        nodes.push(overlay("data-editor-search-match", format!("{s_col}-{e_col}"), x0, x1, bg));
+        overlays.push(overlay("data-editor-search-match", format!("{s_col}-{e_col}"), x0, x1, bg));
     }
     if let Some(b_col) = matching_bracket_col {
         if b_col < line_chars {
             let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, b_col), font_size);
             let x1 = pad_left
                 + measure_mono_prefix_width(char_slice_to_str(line_text, 0, (b_col + 1).min(line_chars)), font_size);
-            nodes.push(overlay("data-editor-bracket-match", b_col.to_string(), x0, x1, &theme.bracket_match_bg));
+            overlays.push(overlay("data-editor-bracket-match", b_col.to_string(), x0, x1, &theme.bracket_match_bg));
         }
     }
     for &(s_col, e_col) in selections {
@@ -2816,7 +2907,7 @@ fn build_themed_line_spans(
         }
         let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
         let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
-        nodes.push(NodeBlueprint::element(
+        overlays.push(NodeBlueprint::element(
             Tag::Div,
             vec!["absolute top-0 bottom-0 pointer-events-none z-0".to_string()],
             vec![
@@ -2868,31 +2959,39 @@ fn build_themed_line_spans(
 
         if local_start == 0 {
             if !text.is_empty() {
-                let rendered = transform_display_chars(
-                    &text,
-                    r_start,
-                    &line_char_vec,
-                    leading_ws_end,
-                    trailing_ws_start,
-                    selections,
-                    render_whitespace,
-                    render_control_chars,
-                );
+                let rendered = if needs_char_vec {
+                    transform_display_chars(
+                        &text,
+                        r_start,
+                        &line_char_vec,
+                        leading_ws_end,
+                        trailing_ws_start,
+                        selections,
+                        render_whitespace,
+                        render_control_chars,
+                    )
+                } else {
+                    text
+                };
                 nodes.push(make_code_span(rendered, Some(style.as_str())));
             }
         } else if local_start < run_len {
             let tail = char_slice_to_str(&text, local_start, run_len);
             if !tail.is_empty() {
-                let rendered = transform_display_chars(
-                    tail,
-                    r_start + local_start,
-                    &line_char_vec,
-                    leading_ws_end,
-                    trailing_ws_start,
-                    selections,
-                    render_whitespace,
-                    render_control_chars,
-                );
+                let rendered = if needs_char_vec {
+                    transform_display_chars(
+                        tail,
+                        r_start + local_start,
+                        &line_char_vec,
+                        leading_ws_end,
+                        trailing_ws_start,
+                        selections,
+                        render_whitespace,
+                        render_control_chars,
+                    )
+                } else {
+                    tail.to_string()
+                };
                 nodes.push(make_code_span(rendered, Some(style.as_str())));
             }
         }
@@ -2902,6 +3001,19 @@ fn build_themed_line_spans(
         emit_point(&mut nodes, points[pt_idx].2);
         pt_idx += 1;
     }
+
+    // One stacking wrapper for all text runs (instead of one per token span) keeps the display
+    // list free of per-span clip/stacking churn while text still paints above the overlays.
+    let mut out = overlays;
+    if !nodes.is_empty() {
+        out.push(NodeBlueprint::element(
+            Tag::Div,
+            vec!["relative z-10 flex items-center whitespace-pre shrink-0 pointer-events-none".to_string()],
+            Vec::new(),
+            nodes,
+        ));
+    }
+    let mut nodes = out;
 
     for c in clamped_carets {
         let left_px = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, c), font_size);

@@ -178,3 +178,48 @@ fn test_syntax_provider_caches_lines_and_minimap_caches_by_revision() {
     let _ = cmds_1;
     let _ = Cell::new(0u8);
 }
+
+fn big_rust_source(lines: usize) -> String {
+    let mut s = String::new();
+    for i in 0..lines {
+        match i % 4 {
+            0 => s.push_str(&format!("fn function_{i}(a: usize, b: &str) -> Option<Vec<usize>> {{\n")),
+            1 => s.push_str("    let value = a.wrapping_mul(31).wrapping_add(b.len()); // comment\n"),
+            2 => s.push_str("    if value > 10 { return Some(vec![value, a, 42]); }\n"),
+            _ => s.push_str("}\n"),
+        }
+    }
+    s
+}
+
+#[test]
+fn test_large_file_render_and_scroll_performance() {
+    clear_persistent_signals();
+    clear_dom_timers();
+    let handle = CodeEditorHandle::new(&big_rust_source(5000), Language::Rust);
+    let mut opts = CodeEditorOptions::default();
+    opts.viewport_height = Some(900.0);
+
+    // Warm-up.
+    let _ = render_interactive_editor(&handle, &opts);
+
+    let t = Instant::now();
+    for i in 0..100usize {
+        handle.with_editor_mut(|ed| {
+            ed.cursors_mut().set_single(strata_editor::Position::new(2000 + (i % 30), (i % 12) + 1));
+        });
+        let _ = render_interactive_editor(&handle, &opts);
+    }
+    let caret_us = t.elapsed().as_micros() as f64 / 100.0;
+
+    let t = Instant::now();
+    for i in 0..100usize {
+        handle.with_editor_mut(|ed| ed.set_scroll_top(i as f32 * 22.0 * 37.0));
+        let _ = render_interactive_editor(&handle, &opts);
+    }
+    let scroll_us = t.elapsed().as_micros() as f64 / 100.0;
+
+    println!("PERF caret-move render: {caret_us:.0} us/frame, scroll render: {scroll_us:.0} us/frame");
+    assert!(caret_us < 2_000.0, "caret-move render too slow: {caret_us} us");
+    assert!(scroll_us < 5_000.0, "scroll render too slow: {scroll_us} us");
+}

@@ -413,6 +413,17 @@ fn snap_char_boundary(s: &str, mut byte_idx: usize) -> usize {
 }
 
 fn collect_leaf_tokens(node: Node, line_idx: usize, out: &mut Vec<SyntaxToken>, line_text: &str) {
+    let mut cursor = node.walk();
+    collect_leaf_tokens_cursor(&mut cursor, line_idx, out, line_text);
+}
+
+fn collect_leaf_tokens_cursor(
+    cursor: &mut tree_sitter::TreeCursor,
+    line_idx: usize,
+    out: &mut Vec<SyntaxToken>,
+    line_text: &str,
+) {
+    let node = cursor.node();
     if node.start_position().row > line_idx || node.end_position().row < line_idx {
         return;
     }
@@ -458,86 +469,126 @@ fn collect_leaf_tokens(node: Node, line_idx: usize, out: &mut Vec<SyntaxToken>, 
         return;
     }
 
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_leaf_tokens(child, line_idx, out, line_text);
+    // Jump straight to the first child overlapping `line_idx` in O(log N), then walk only
+    // siblings that touch `line_idx` (stopping as soon as a sibling starts after `line_idx`).
+    if cursor
+        .goto_first_child_for_point(tree_sitter::Point::new(line_idx, 0))
+        .is_some()
+    {
+        loop {
+            if cursor.node().start_position().row > line_idx {
+                break;
+            }
+            collect_leaf_tokens_cursor(cursor, line_idx, out, line_text);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
+        cursor.goto_parent();
     }
 }
 
 fn collect_ast_fold_ranges(node: Node, out: &mut Vec<FoldRange>) {
+    let mut cursor = node.walk();
+    let mut by_start: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    collect_ast_fold_ranges_cursor(&mut cursor, out, &mut by_start);
+}
+
+fn collect_ast_fold_ranges_cursor(
+    cursor: &mut tree_sitter::TreeCursor,
+    out: &mut Vec<FoldRange>,
+    by_start: &mut std::collections::HashMap<usize, usize>,
+) {
+    let node = cursor.node();
     let start_row = node.start_position().row;
     let end_row = node.end_position().row;
 
-    if end_row > start_row {
-        let is_foldable = matches!(
-            node.kind(),
-            "block"
-                | "declaration_list"
-                | "match_block"
-                | "statement_block"
-                | "field_declaration_list"
-                | "enum_variant_list"
-                | "enumerator_list"
-                | "object"
-                | "array"
-                | "function_item"
-                | "impl_item"
-                | "struct_item"
-                | "enum_item"
-                | "trait_item"
-                | "mod_item"
-                | "function_declaration"
-                | "class_declaration"
-                | "class_body"
-                | "switch_body"
-                | "block_comment"
-                // C / C++
-                | "compound_statement"
-                | "namespace_definition"
-                | "class_specifier"
-                | "struct_specifier"
-                | "function_definition"
-                | "preproc_if"
-                | "preproc_ifdef"
-                | "initializer_list"
-                // Python
-                | "class_definition"
-                | "if_statement"
-                | "for_statement"
-                | "while_statement"
-                | "try_statement"
-                | "with_statement"
-                | "match_statement"
-                | "dictionary"
-                | "list"
-                | "tuple"
-                | "parenthesized_expression"
-        );
+    if end_row <= start_row {
+        return;
+    }
 
-        if is_foldable {
-            if let Some(existing) = out.iter_mut().find(|r| r.start_line == start_row) {
-                if end_row > existing.end_line {
-                    existing.end_line = end_row;
-                }
-            } else {
-                out.push(FoldRange {
-                    start_line: start_row,
-                    end_line: end_row,
-                    collapsed: false,
-                });
+    let is_foldable = matches!(
+        node.kind(),
+        "block"
+            | "declaration_list"
+            | "match_block"
+            | "statement_block"
+            | "field_declaration_list"
+            | "enum_variant_list"
+            | "enumerator_list"
+            | "object"
+            | "array"
+            | "function_item"
+            | "impl_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "mod_item"
+            | "function_declaration"
+            | "class_declaration"
+            | "class_body"
+            | "switch_body"
+            | "block_comment"
+            // C / C++
+            | "compound_statement"
+            | "namespace_definition"
+            | "class_specifier"
+            | "struct_specifier"
+            | "function_definition"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "initializer_list"
+            // Python
+            | "class_definition"
+            | "if_statement"
+            | "for_statement"
+            | "while_statement"
+            | "try_statement"
+            | "with_statement"
+            | "match_statement"
+            | "dictionary"
+            | "list"
+            | "tuple"
+            | "parenthesized_expression"
+    );
+
+    if is_foldable {
+        if let Some(&idx) = by_start.get(&start_row) {
+            if end_row > out[idx].end_line {
+                out[idx].end_line = end_row;
             }
+        } else {
+            let idx = out.len();
+            by_start.insert(start_row, idx);
+            out.push(FoldRange {
+                start_line: start_row,
+                end_line: end_row,
+                collapsed: false,
+            });
         }
     }
 
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_ast_fold_ranges(child, out);
+    if cursor.goto_first_child() {
+        loop {
+            collect_ast_fold_ranges_cursor(cursor, out, by_start);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
+        cursor.goto_parent();
     }
 }
 
 fn collect_tree_sitter_errors(node: Node, out: &mut Vec<SyntaxDiagnostic>) {
+    let mut cursor = node.walk();
+    collect_tree_sitter_errors_cursor(&mut cursor, out);
+}
+
+fn collect_tree_sitter_errors_cursor(
+    cursor: &mut tree_sitter::TreeCursor,
+    out: &mut Vec<SyntaxDiagnostic>,
+) {
+    let node = cursor.node();
     if node.is_error() || node.is_missing() {
         let s = node.start_position();
         let e = node.end_position();
@@ -557,10 +608,14 @@ fn collect_tree_sitter_errors(node: Node, out: &mut Vec<SyntaxDiagnostic>) {
     if !node.has_error() {
         return;
     }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_tree_sitter_errors(child, out);
+    if cursor.goto_first_child() {
+        loop {
+            collect_tree_sitter_errors_cursor(cursor, out);
+            if !cursor.goto_next_sibling() {
+                break;
+            }
         }
+        cursor.goto_parent();
     }
 }
 
