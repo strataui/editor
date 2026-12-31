@@ -125,6 +125,7 @@ pub struct DiagnosticCollection {
     syntax_diagnostics: Vec<EditorDiagnostic>,
     external_diagnostics: Vec<EditorDiagnostic>,
     include_syntax_diagnostics: bool,
+    revision: u64,
 }
 
 impl DiagnosticCollection {
@@ -133,35 +134,59 @@ impl DiagnosticCollection {
             syntax_diagnostics: Vec::new(),
             external_diagnostics: Vec::new(),
             include_syntax_diagnostics: true,
+            revision: 0,
         }
+    }
+
+    /// Monotonic counter bumped on every diagnostics mutation (cheap change detection).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Enables or disables automatic inclusion of real-time syntax diagnostics.
     pub fn set_include_syntax_diagnostics(&mut self, enabled: bool) {
+        if self.include_syntax_diagnostics != enabled {
+            self.bump();
+        }
         self.include_syntax_diagnostics = enabled;
     }
 
     /// Replaces the live syntax diagnostics produced by `SyntaxHighlighter`.
     pub fn set_syntax_diagnostics(&mut self, diags: Vec<SyntaxDiagnostic>) {
-        self.syntax_diagnostics = diags
+        let new: Vec<EditorDiagnostic> = diags
             .iter()
             .map(EditorDiagnostic::from_syntax_diagnostic)
             .collect();
+        if new != self.syntax_diagnostics {
+            self.syntax_diagnostics = new;
+            self.bump();
+        }
     }
 
     /// Replaces external/LSP diagnostics without touching live syntax diagnostics.
     pub fn set_external(&mut self, diagnostics: Vec<EditorDiagnostic>) {
-        self.external_diagnostics = diagnostics;
+        if diagnostics != self.external_diagnostics {
+            self.external_diagnostics = diagnostics;
+            self.bump();
+        }
     }
 
     /// Appends a single external diagnostic.
     pub fn push_external(&mut self, diagnostic: EditorDiagnostic) {
         self.external_diagnostics.push(diagnostic);
+        self.bump();
     }
 
     /// Clears external diagnostics.
     pub fn clear_external(&mut self) {
-        self.external_diagnostics.clear();
+        if !self.external_diagnostics.is_empty() {
+            self.external_diagnostics.clear();
+            self.bump();
+        }
     }
 
     /// Iterates over all active diagnostics (syntax + external).

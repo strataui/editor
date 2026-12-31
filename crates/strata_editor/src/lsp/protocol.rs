@@ -636,17 +636,11 @@ pub fn parse_hover_response(
     if markdown.trim().is_empty() {
         return None;
     }
-    let title = markdown
-        .lines()
-        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("```"))
-        .unwrap_or("Hover")
-        .trim()
-        .to_string();
     let range = obj
         .get("range")
         .and_then(|r| lsp_to_range(buf, r, encoding));
     Some(HoverInfo {
-        title,
+        title: String::new(),
         markdown,
         range,
     })

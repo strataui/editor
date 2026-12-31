@@ -94,6 +94,11 @@ pub struct CodeEditorOptions {
     pub on_goto_definition: Option<Rc<dyn Fn(SourceLocation)>>,
     /// Optional callback invoked when a [`CodeAction`] (`Ctrl+.`) is accepted.
     pub on_code_action: Option<Rc<dyn Fn(CodeAction)>>,
+    /// Optional callback invoked (deferred, never re-entrantly during render) whenever the
+    /// editor's diagnostics collection changes (syntax or LSP/external diagnostics).
+    pub on_diagnostics_change: Option<Rc<dyn Fn(&[EditorDiagnostic])>>,
+    /// When `true`, the editor runs its own 530ms caret blink timer (no host timer required).
+    pub auto_blink_caret: bool,
 }
 
 impl std::fmt::Debug for CodeEditorOptions {
@@ -143,7 +148,12 @@ impl std::fmt::Debug for CodeEditorOptions {
             .field(
                 "on_code_action",
                 &self.on_code_action.as_ref().map(|_| "<callback>"),
-            );
+            )
+            .field(
+                "on_diagnostics_change",
+                &self.on_diagnostics_change.as_ref().map(|_| "<callback>"),
+            )
+            .field("auto_blink_caret", &self.auto_blink_caret);
         #[cfg(feature = "builtin-lsp")]
         ds.field("lsp_client", &self.lsp_client.is_some());
         ds.finish()
@@ -182,12 +192,32 @@ impl Default for CodeEditorOptions {
             lsp_client: None,
             on_goto_definition: None,
             on_code_action: None,
+            on_diagnostics_change: None,
+            auto_blink_caret: false,
         }
     }
 }
 
+/// Transient interaction state shared by all clones of a [`CodeEditorHandle`] (and persisted
+/// across hook re-renders via `PendingChangeState`).
+#[derive(Default)]
+struct EditorUiState {
+    pointer_in_hover_popup: std::cell::Cell<bool>,
+    hover_hide_timer: std::cell::Cell<Option<strata_dom::TimerId>>,
+    /// `(line, start_col, end_col)` of the Ctrl/Cmd+hover navigable token.
+    ctrl_hover_link: std::cell::Cell<Option<(usize, usize, usize)>>,
+    /// Viewport-relative position of the built-in right-click context menu.
+    context_menu_pos: std::cell::Cell<Option<(f32, f32)>>,
+    goto_line_open: std::cell::Cell<bool>,
+    goto_line_query: RefCell<String>,
+    blink_hidden: std::cell::Cell<bool>,
+    blink_timer: std::cell::Cell<Option<strata_dom::TimerId>>,
+}
+
 #[derive(Default)]
 struct PendingChangeState {
+    ui: Rc<EditorUiState>,
+    last_diag_revision: u64,
     on_change_timer: Option<strata_dom::TimerId>,
     diag_timer: Option<strata_dom::TimerId>,
     last_on_change: Option<Rc<dyn Fn(String)>>,
@@ -207,6 +237,9 @@ pub struct CodeEditorHandle {
     measured_viewport_height: Rc<std::cell::Cell<Option<f32>>>,
     minimap_cache: Rc<RefCell<Option<MinimapCache>>>,
     pending_change: Rc<RefCell<PendingChangeState>>,
+    hover_timer: Rc<std::cell::Cell<Option<strata_dom::TimerId>>>,
+    last_hover_cell: Rc<std::cell::Cell<Option<Position>>>,
+    ui: Rc<EditorUiState>,
     #[cfg(feature = "builtin-lsp")]
     lsp_attachment: Rc<RefCell<Option<LspAttachment>>>,
 }
@@ -233,9 +266,13 @@ impl CodeEditorHandle {
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
             minimap_cache: Rc::new(RefCell::new(None)),
             pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
+            hover_timer: Rc::new(std::cell::Cell::new(None)),
+            last_hover_cell: Rc::new(std::cell::Cell::new(None)),
+            ui: Rc::new(EditorUiState::default()),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
+        .with_ui()
     }
 
     /// Creates a standalone handle initialized with a pluggable [`LanguageConfig`] and [`SyntaxProvider`].
@@ -255,9 +292,13 @@ impl CodeEditorHandle {
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
             minimap_cache: Rc::new(RefCell::new(None)),
             pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
+            hover_timer: Rc::new(std::cell::Cell::new(None)),
+            last_hover_cell: Rc::new(std::cell::Cell::new(None)),
+            ui: Rc::new(EditorUiState::default()),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
+        .with_ui()
     }
 
     /// Creates a new standalone handle initialized with `initial_text` and a built-in [`Language`].
@@ -270,9 +311,13 @@ impl CodeEditorHandle {
             measured_viewport_height: Rc::new(std::cell::Cell::new(None)),
             minimap_cache: Rc::new(RefCell::new(None)),
             pending_change: Rc::new(RefCell::new(PendingChangeState::default())),
+            hover_timer: Rc::new(std::cell::Cell::new(None)),
+            last_hover_cell: Rc::new(std::cell::Cell::new(None)),
+            ui: Rc::new(EditorUiState::default()),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment: Rc::new(RefCell::new(None)),
         }
+        .with_ui()
     }
 
     fn from_parts(
@@ -291,8 +336,127 @@ impl CodeEditorHandle {
             measured_viewport_height,
             minimap_cache,
             pending_change,
+            hover_timer: Rc::new(std::cell::Cell::new(None)),
+            last_hover_cell: Rc::new(std::cell::Cell::new(None)),
+            ui: Rc::new(EditorUiState::default()),
             #[cfg(feature = "builtin-lsp")]
             lsp_attachment,
+        }
+        .with_ui()
+    }
+
+    fn with_ui(mut self) -> Self {
+        self.ui = Rc::clone(&self.pending_change.borrow().ui);
+        self
+    }
+
+    /// Monotonic diagnostics revision (bumps on every syntax/LSP diagnostics change), letting
+    /// embedders react to async diagnostics without hashing them each frame.
+    pub fn diagnostics_revision(&self) -> u64 {
+        let _ = self.revision.get();
+        self.inner.borrow().diagnostics_revision()
+    }
+
+    fn cancel_blink(&self) {
+        if let Some(t) = self.ui.blink_timer.take() {
+            strata_dom::cancel_timeout(t);
+        }
+        self.ui.blink_hidden.set(false);
+    }
+
+    fn ensure_blink_timer(&self) {
+        if self.ui.blink_timer.get().is_some() {
+            return;
+        }
+        let h = self.clone();
+        let tid = strata_dom::schedule_timeout(std::time::Duration::from_millis(530), move || {
+            h.ui.blink_timer.set(None);
+            h.ui.blink_hidden.set(!h.ui.blink_hidden.get());
+            h.notify();
+        });
+        self.ui.blink_timer.set(Some(tid));
+    }
+
+    fn schedule_hover_hide(&self) {
+        if let Some(t) = self.ui.hover_hide_timer.take() {
+            strata_dom::cancel_timeout(t);
+        }
+        let h = self.clone();
+        let tid = strata_dom::schedule_timeout(std::time::Duration::from_millis(180), move || {
+            h.ui.hover_hide_timer.set(None);
+            if h.ui.pointer_in_hover_popup.get() {
+                return;
+            }
+            let visible = h.inner.borrow().decorations().hover.visible;
+            if visible {
+                h.inner.borrow_mut().decorations_mut().hover.hide();
+                h.notify();
+            }
+        });
+        self.ui.hover_hide_timer.set(Some(tid));
+    }
+
+    fn clear_ctrl_link(&self) {
+        if self.ui.ctrl_hover_link.take().is_some() {
+            self.notify();
+        }
+    }
+
+    pub(crate) fn goto_line_input_dom_id(&self) -> String {
+        format!("strata-editor-goto-line-{:x}", Rc::as_ptr(&self.inner) as usize)
+    }
+
+    /// Opens the built-in `Go to Line[:Col]` quick-jump bar (`Ctrl+G`).
+    pub fn open_goto_line(&self) {
+        self.ui.goto_line_query.borrow_mut().clear();
+        self.ui.goto_line_open.set(true);
+        self.ui.context_menu_pos.set(None);
+        strata_dom::hooks::request_focus_by_id(self.goto_line_input_dom_id());
+        self.notify();
+    }
+
+    /// Closes the built-in Go to Line bar.
+    pub fn close_goto_line(&self) {
+        if self.ui.goto_line_open.replace(false) {
+            self.notify();
+        }
+    }
+
+    /// Returns `true` while the built-in Go to Line bar is visible.
+    pub fn is_goto_line_open(&self) -> bool {
+        self.ui.goto_line_open.get()
+    }
+
+    /// Parses `line` or `line:col` (1-based) and jumps the primary cursor there.
+    pub fn goto_line_query(&self, query: &str) -> bool {
+        let mut parts = query.trim().splitn(2, ':');
+        let Some(line) = parts.next().and_then(|l| l.trim().parse::<usize>().ok()) else {
+            return false;
+        };
+        let col = parts
+            .next()
+            .and_then(|c| c.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        self.with_editor_mut(|ed| {
+            let last = ed.line_count().saturating_sub(1);
+            let l = line.saturating_sub(1).min(last);
+            let max_col = ed.buffer().line_len(l);
+            let c = col.saturating_sub(1).min(max_col);
+            ed.set_cursor(Position::new(l, c));
+            ed.ensure_cursor_visible();
+        });
+        true
+    }
+
+    /// Returns `true` when an external LSP client is attached directly to this handle.
+    pub fn has_lsp(&self) -> bool {
+        #[cfg(feature = "builtin-lsp")]
+        {
+            self.lsp_attachment.borrow().is_some()
+        }
+        #[cfg(not(feature = "builtin-lsp"))]
+        {
+            false
         }
     }
 
@@ -506,14 +670,20 @@ impl CodeEditorHandle {
         self.with_editor(CodeEditor::diagnostic_counts)
     }
 
+    pub(crate) fn find_input_dom_id(&self) -> String {
+        format!("strata-editor-find-query-{:x}", Rc::as_ptr(&self.inner) as usize)
+    }
+
     /// Opens the Find bar.
     pub fn open_find(&self) {
         self.with_editor_mut(CodeEditor::open_find);
+        strata_dom::hooks::request_focus_by_id(self.find_input_dom_id());
     }
 
     /// Opens the Find & Replace bar.
     pub fn open_replace(&self) {
         self.with_editor_mut(CodeEditor::open_replace);
+        strata_dom::hooks::request_focus_by_id(self.find_input_dom_id());
     }
 
     /// Collapses all foldable blocks.
@@ -596,7 +766,7 @@ impl CodeEditorHandle {
         &self,
         on_goto_definition: Option<&Rc<dyn Fn(SourceLocation)>>,
     ) -> bool {
-        self.poll_intelligence_inner(on_goto_definition, true)
+        self.poll_intelligence_inner(on_goto_definition, true, false)
     }
 
     #[cfg(feature = "builtin-lsp")]
@@ -604,6 +774,7 @@ impl CodeEditorHandle {
         &self,
         on_goto_definition: Option<&Rc<dyn Fn(SourceLocation)>>,
         notify_on_change: bool,
+        defer_callbacks: bool,
     ) -> bool {
         let mut att_guard = self.lsp_attachment.borrow_mut();
         let Some(att) = att_guard.as_mut() else {
@@ -713,6 +884,9 @@ impl CodeEditorHandle {
                         items,
                         ..
                     } if uri == target_uri => {
+                        if ed.cursors().primary().focus != position {
+                            continue;
+                        }
                         if items.is_empty() {
                             ed.decorations_mut().completion.close();
                         } else {
@@ -802,7 +976,13 @@ impl CodeEditorHandle {
         }
 
         if let (Some(cb), Some(loc)) = (on_goto_definition, def_to_emit) {
-            cb(loc);
+            if defer_callbacks {
+                // Never re-enter host callbacks while the host is borrowing UI state in render.
+                let cb = Rc::clone(cb);
+                strata_dom::schedule_timeout(std::time::Duration::from_millis(0), move || cb(loc));
+            } else {
+                cb(loc);
+            }
         }
         if changed && notify_on_change {
             self.notify();
@@ -1215,7 +1395,7 @@ pub fn render_interactive_editor(
                 handle.attach_lsp(Arc::clone(client), uri.clone(), lang_str);
             }
         }
-        let _ = handle.poll_intelligence_inner(options.on_goto_definition.as_ref(), false);
+        let _ = handle.poll_intelligence_inner(options.on_goto_definition.as_ref(), false, true);
     }
 
     const DEFAULT_AUTO_VIEWPORT_HEIGHT: f32 = 480.0;
@@ -1248,6 +1428,38 @@ pub fn render_interactive_editor(
         let _ = ed.poll_diagnostics();
         let _ = ed.ensure_folds_cached();
     }
+
+    // Deferred (never re-entrant) diagnostics-change notification.
+    if let Some(cb) = options.on_diagnostics_change.as_ref() {
+        let rev = handle.inner.borrow().diagnostics_revision();
+        let advanced = {
+            let mut st = handle.pending_change.borrow_mut();
+            if st.last_diag_revision != rev {
+                st.last_diag_revision = rev;
+                true
+            } else {
+                false
+            }
+        };
+        if advanced {
+            let cb = Rc::clone(cb);
+            let h = handle.clone();
+            strata_dom::schedule_timeout(std::time::Duration::from_millis(0), move || {
+                let diags = h.inner.borrow().diagnostics().all_sorted();
+                cb(&diags);
+            });
+        }
+    }
+
+    // Built-in opt-in caret blink timer.
+    if options.auto_blink_caret {
+        handle.ensure_blink_timer();
+    } else if handle.ui.blink_timer.get().is_some() || handle.ui.blink_hidden.get() {
+        handle.cancel_blink();
+    }
+    let caret_vis =
+        options.caret_visible && !(options.auto_blink_caret && handle.ui.blink_hidden.get());
+    let ctrl_link = handle.ui.ctrl_hover_link.get();
 
     let ed = handle.inner.borrow();
     let theme = options.theme.clone().unwrap_or_else(|| ed.theme().clone());
@@ -1610,7 +1822,7 @@ pub fn render_interactive_editor(
             })
             .collect();
 
-        let mut code_spans = build_themed_line_spans(
+        let mut code_spans = build_themed_line_spans_ex(
             line_str,
             &tokens,
             &theme,
@@ -1628,8 +1840,11 @@ pub fn render_interactive_editor(
             ed.render_whitespace(),
             ed.render_control_chars(),
             options.font_size,
-            options.caret_visible,
+            caret_vis,
             &options.cursor_style,
+            ctrl_link
+                .filter(|(l, _, _)| *l == logical_line)
+                .map(|(_, a, b)| (a, b)),
         );
 
         // Collapsed fold pill `⋯ N lines`
@@ -1666,11 +1881,15 @@ pub fn render_interactive_editor(
             code_attrs.push(Attribute::property("data-has-diagnostic", "true"));
         }
 
+        let row_cursor_cls = if ctrl_link.is_some() {
+            "cursor-pointer"
+        } else {
+            "cursor-text"
+        };
         row_children.push(NodeBlueprint::element(
             Tag::Div,
             vec![
-                "flex-1 min-w-0 h-full flex items-center pl-2.5 pr-4 whitespace-pre font-mono relative overflow-hidden cursor-text"
-                    .to_string(),
+                format!("flex-1 min-w-0 h-full flex items-center pl-2.5 pr-4 whitespace-pre font-mono relative overflow-hidden {row_cursor_cls}"),
             ],
             code_attrs,
             code_spans,
@@ -1803,7 +2022,7 @@ pub fn render_interactive_editor(
         ));
     }
 
-    // Optional Floating Top-Right VS Code Inline Find & Replace Overlay
+    // Optional Floating Inline Find & Replace Overlay
     if ed.search().is_open {
         viewport_children.push(build_find_replace_bar(
             handle,
@@ -1816,6 +2035,11 @@ pub fn render_interactive_editor(
         ));
     }
 
+    // Optional Floating Go to Line[:Col] Quick-Jump Overlay (`Ctrl+G`)
+    if handle.is_goto_line_open() {
+        viewport_children.push(build_goto_line_bar(handle, &theme, ed.line_count()));
+    }
+
     // Optional IntelliSense Completion Popup
     if ed.decorations().completion.visible && !ed.decorations().completion.items.is_empty() {
         let comp = &ed.decorations().completion;
@@ -1824,7 +2048,7 @@ pub fn render_interactive_editor(
             .unwrap_or(comp.anchor_line);
         let top_px = ((anchor_row + 1) as f32 * effective_lh - scroll_top)
             .clamp(4.0, (effective_vh - 140.0).max(4.0));
-        let left_px = (gutter_width + 10.0 + comp.anchor_col as f32 * ed.char_width())
+        let left_px = (gutter_width + 10.0 + ed.col_to_x(comp.anchor_line, comp.anchor_col))
             .clamp(gutter_width + 8.0, 520.0);
 
         let mut comp_rows = Vec::new();
@@ -1923,44 +2147,48 @@ pub fn render_interactive_editor(
             let anchor_row = ed
                 .logical_to_display_row(hover.anchor_line)
                 .unwrap_or(hover.anchor_line);
+            let max_h = 260.0_f32.min((effective_vh - 16.0).max(64.0));
             let top_px = ((anchor_row + 1) as f32 * effective_lh - scroll_top)
-                .clamp(4.0, (effective_vh - 96.0).max(4.0));
-            let left_px = (gutter_width + 10.0 + hover.anchor_col as f32 * ed.char_width())
-                .clamp(gutter_width + 8.0, 480.0);
+                .clamp(4.0, (effective_vh - 72.0).max(4.0));
+            let max_h_clamped = max_h.min((effective_vh - top_px - 6.0).max(56.0));
+            let left_px = (gutter_width + 10.0 + ed.col_to_x(hover.anchor_line, hover.anchor_col))
+                .clamp(gutter_width + 8.0, 440.0);
 
-            let mut hover_kids = Vec::new();
-            if !info.title.is_empty() {
-                hover_kids.push(NodeBlueprint::element(
-                    Tag::Div,
-                    vec!["font-semibold pb-1 mb-1 border-b".to_string()],
-                    vec![Attribute::property(
-                        "style",
-                        format!("border-color: {}; color: {};", theme.panel_border, theme.caret),
-                    )],
-                    vec![NodeBlueprint::text(info.title.clone())],
-                ));
-            }
-            if !info.markdown.is_empty() {
-                hover_kids.push(NodeBlueprint::element(
-                    Tag::Div,
-                    vec!["whitespace-pre-wrap".to_string()],
-                    Vec::new(),
-                    vec![NodeBlueprint::text(info.markdown.clone())],
-                ));
-            }
+            let hover_kids = render_hover_markdown(info, &theme);
+            let h_hover_enter = handle.clone();
+            let h_hover_leave = handle.clone();
 
             viewport_children.push(NodeBlueprint::element(
                 Tag::Div,
-                vec!["absolute rounded border px-2.5 py-1.5 text-xs font-mono shadow-lg z-30 max-w-[460px] flex flex-col".to_string()],
+                vec!["absolute rounded border px-2.5 py-1.5 text-[12px] font-sans leading-snug shadow-lg z-30 max-w-[460px] max-h-[260px] overflow-y-auto select-text cursor-text flex flex-col gap-0.5".to_string()],
                 vec![
                     Attribute::property("data-editor-hover-popup", "true"),
                     Attribute::property(
                         "style",
                         format!(
-                            "top: {:.1}px; left: {:.1}px; background-color: {}; color: {}; border-color: {};",
-                            top_px, left_px, theme.panel_bg, theme.fg, theme.panel_border
+                            "top: {:.1}px; left: {:.1}px; max-height: {:.1}px; background-color: {}; color: {}; border-color: {};",
+                            top_px, left_px, max_h_clamped, theme.panel_bg, theme.fg, theme.panel_border
                         ),
                     ),
+                    Attribute::event_listener(EventType::MouseMove, |e: Event| {
+                        e.stop_propagation();
+                    }),
+                    Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                        e.stop_propagation();
+                    }),
+                    Attribute::event_listener(EventType::Wheel, |e: Event| {
+                        e.stop_propagation();
+                    }),
+                    Attribute::event_listener(EventType::MouseEnter, move |_| {
+                        h_hover_enter.ui.pointer_in_hover_popup.set(true);
+                        if let Some(tid) = h_hover_enter.ui.hover_hide_timer.take() {
+                            strata_dom::cancel_timeout(tid);
+                        }
+                    }),
+                    Attribute::event_listener(EventType::MouseLeave, move |_| {
+                        h_hover_leave.ui.pointer_in_hover_popup.set(false);
+                        h_hover_leave.schedule_hover_hide();
+                    }),
                 ],
                 hover_kids,
             ));
@@ -1981,7 +2209,7 @@ pub fn render_interactive_editor(
                     .unwrap_or(sh.anchor_line);
                 let top_px = (anchor_row as f32 * effective_lh - scroll_top - 42.0)
                     .clamp(4.0, (effective_vh - 64.0).max(4.0));
-                let left_px = (gutter_width + 10.0 + sh.anchor_col as f32 * ed.char_width())
+                let left_px = (gutter_width + 10.0 + ed.col_to_x(sh.anchor_line, sh.anchor_col))
                     .clamp(gutter_width + 8.0, 480.0);
 
                 let mut sh_kids = vec![NodeBlueprint::element(
@@ -2005,7 +2233,7 @@ pub fn render_interactive_editor(
                 }
                 viewport_children.push(NodeBlueprint::element(
                     Tag::Div,
-                    vec!["absolute rounded border px-2.5 py-1 text-xs font-mono shadow-lg z-30 max-w-[520px] flex flex-col".to_string()],
+                    vec!["absolute rounded border px-2.5 py-1 text-xs font-mono shadow-lg z-30 max-w-[520px] max-h-[240px] overflow-y-auto select-text cursor-text flex flex-col".to_string()],
                     vec![
                         Attribute::property("data-editor-signature-help-popup", "true"),
                         Attribute::property(
@@ -2015,6 +2243,15 @@ pub fn render_interactive_editor(
                                 top_px, left_px, theme.panel_bg, theme.fg, theme.panel_border
                             ),
                         ),
+                        Attribute::event_listener(EventType::MouseMove, |e: Event| {
+                            e.stop_propagation();
+                        }),
+                        Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                            e.stop_propagation();
+                        }),
+                        Attribute::event_listener(EventType::Wheel, |e: Event| {
+                            e.stop_propagation();
+                        }),
                     ],
                     sh_kids,
                 ));
@@ -2030,7 +2267,7 @@ pub fn render_interactive_editor(
             .unwrap_or(ca.anchor_line);
         let top_px = ((anchor_row + 1) as f32 * effective_lh - scroll_top)
             .clamp(4.0, (effective_vh - 120.0).max(4.0));
-        let left_px = (gutter_width + 10.0 + ca.anchor_col as f32 * ed.char_width())
+        let left_px = (gutter_width + 10.0 + ed.col_to_x(ca.anchor_line, ca.anchor_col))
             .clamp(gutter_width + 8.0, 480.0);
 
         let mut action_rows = Vec::new();
@@ -2089,9 +2326,39 @@ pub fn render_interactive_editor(
                         top_px, left_px, theme.panel_bg, theme.panel_border
                     ),
                 ),
+                Attribute::event_listener(EventType::MouseMove, |e: Event| {
+                    e.stop_propagation();
+                }),
+                Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                    e.stop_propagation();
+                }),
+                Attribute::event_listener(EventType::Wheel, |e: Event| {
+                    e.stop_propagation();
+                }),
             ],
             action_rows,
         ));
+    }
+
+    // Built-in Default Right-Click Context Menu (when host does not supply `on_context_menu`)
+    if options.on_context_menu.is_none() {
+        if let Some((menu_x, menu_y)) = handle.ui.context_menu_pos.get() {
+            viewport_children.push(build_default_context_menu(
+                handle,
+                &theme,
+                menu_x,
+                menu_y,
+                effective_vh,
+                options.language_registry.clone(),
+                options.document_uri.clone(),
+                options.workspace_root.clone(),
+                options.on_goto_definition.clone(),
+                options.on_change.clone(),
+                options.on_change_revision.clone(),
+                options.on_change_debounce_ms,
+                options.diagnostics_debounce_ms,
+            ));
+        }
     }
 
     // Main virtualized viewport pane with exact coordinate frame, I-beam cursor, pointer capture,
@@ -2104,13 +2371,17 @@ pub fn render_interactive_editor(
     };
     let h_down = handle.clone();
     let h_move = handle.clone();
+    let h_leave = handle.clone();
     let h_up = handle.clone();
     let h_wheel = handle.clone();
     let on_ctx = options.on_context_menu.clone();
     let on_focus_down = options.on_focus.clone();
     let reg_down = options.language_registry.clone();
+    let reg_move = options.language_registry.clone();
     let doc_uri_down = options.document_uri.clone();
+    let doc_uri_move = options.document_uri.clone();
     let ws_root_down = options.workspace_root.clone();
+    let ws_root_move = options.workspace_root.clone();
     let on_def_down = options.on_goto_definition.clone();
     let flex_fill = auto_measure || options.class.contains("flex-1");
     let viewport_style = if flex_fill {
@@ -2121,12 +2392,31 @@ pub fn render_interactive_editor(
             effective_vh, options.font_size
         )
     };
+    let auto_blink_down = options.auto_blink_caret;
+    let auto_blink_key = options.auto_blink_caret;
+    let auto_blink_input = options.auto_blink_caret;
     let mut viewport_attrs = vec![
         Attribute::property("data-editor-viewport", "true"),
         Attribute::property("style", viewport_style),
         Attribute::event_listener(EventType::MouseDown, move |e: Event| {
+            if let Some(tid) = h_down.hover_timer.take() {
+                strata_dom::cancel_timeout(tid);
+            }
+            if let Some(tid) = h_down.ui.hover_hide_timer.take() {
+                strata_dom::cancel_timeout(tid);
+            }
+            if auto_blink_down {
+                h_down.cancel_blink();
+                h_down.ensure_blink_timer();
+            }
             if let Some(cb) = &on_focus_down {
                 cb();
+            }
+            {
+                let mut ed = h_down.inner.borrow_mut();
+                if ed.decorations().hover.visible {
+                    ed.decorations_mut().hover.hide();
+                }
             }
             if e.button == 2 {
                 h_down.with_editor_mut(|editor| {
@@ -2143,8 +2433,17 @@ pub fn render_interactive_editor(
                 });
                 if let Some(cb) = &on_ctx {
                     cb(e.client_x as f32, e.client_y as f32);
+                } else {
+                    h_down
+                        .ui
+                        .context_menu_pos
+                        .set(Some((e.offset_x as f32, e.offset_y as f32)));
+                    h_down.notify();
                 }
                 return;
+            }
+            if h_down.ui.context_menu_pos.take().is_some() {
+                h_down.notify();
             }
             // Ctrl+Click (or Cmd+Click) Go-to-Definition when multi-cursor modifier is Alt
             let trigger_def = (e.ctrl_key || e.meta_key)
@@ -2179,7 +2478,32 @@ pub fn render_interactive_editor(
             }
         }),
         Attribute::event_listener(EventType::MouseMove, move |e: Event| {
+            let next_link = if (reg_move.is_some() || h_move.has_lsp())
+                && (e.ctrl_key || e.meta_key)
+                && !e.alt_key
+                && !e.shift_key
+                && (e.buttons & 1 == 0)
+                && (e.offset_x as f32) >= code_left_offset
+            {
+                let ed = h_move.inner.borrow();
+                let pos = ed.position_from_point(
+                    e.offset_x as f32,
+                    e.offset_y as f32,
+                    code_left_offset,
+                );
+                ed.navigable_token_range_at(pos)
+            } else {
+                None
+            };
+            if h_move.ui.ctrl_hover_link.get() != next_link {
+                h_move.ui.ctrl_hover_link.set(next_link);
+                h_move.notify();
+            }
+
             if e.buttons & 1 != 0 {
+                if let Some(tid) = h_move.hover_timer.take() {
+                    strata_dom::cancel_timeout(tid);
+                }
                 let changed = {
                     let mut editor = h_move.inner.borrow_mut();
                     editor.handle_pointer_drag(
@@ -2191,6 +2515,69 @@ pub fn render_interactive_editor(
                 if changed {
                     h_move.notify();
                 }
+            } else if (reg_move.is_some() || h_move.has_lsp())
+                && (e.offset_x as f32) >= code_left_offset
+            {
+                let pos = h_move.inner.borrow().position_from_point(
+                    e.offset_x as f32,
+                    e.offset_y as f32,
+                    code_left_offset,
+                );
+                if h_move.last_hover_cell.get() == Some(pos) {
+                    return;
+                }
+                h_move.last_hover_cell.set(Some(pos));
+                if let Some(tid) = h_move.hover_timer.take() {
+                    strata_dom::cancel_timeout(tid);
+                }
+                if h_move.inner.borrow().decorations().hover.visible
+                    && !h_move.ui.pointer_in_hover_popup.get()
+                {
+                    h_move.schedule_hover_hide();
+                }
+                let h_timer = h_move.clone();
+                let reg_timer = reg_move.clone();
+                let doc_uri_timer = doc_uri_move.clone();
+                let ws_root_timer = ws_root_move.clone();
+                let tid = strata_dom::schedule_timeout(
+                    std::time::Duration::from_millis(350),
+                    move || {
+                        h_timer.hover_timer.set(None);
+                        if h_timer.inner.borrow().is_pointer_dragging()
+                            || h_timer.last_hover_cell.get() != Some(pos)
+                            || h_timer.ui.pointer_in_hover_popup.get()
+                        {
+                            return;
+                        }
+                        if let Some(hide_tid) = h_timer.ui.hover_hide_timer.take() {
+                            strata_dom::cancel_timeout(hide_tid);
+                        }
+                        {
+                            let mut ed = h_timer.inner.borrow_mut();
+                            ed.push_intelligence_request(EditorIntelligenceRequest::Hover { pos });
+                        }
+                        h_timer.flush_intelligence_requests(
+                            reg_timer.as_ref(),
+                            doc_uri_timer.as_deref(),
+                            ws_root_timer.as_deref(),
+                            None,
+                        );
+                        if h_timer.inner.borrow().decorations().hover.visible {
+                            h_timer.notify();
+                        }
+                    },
+                );
+                h_move.hover_timer.set(Some(tid));
+            }
+        }),
+        Attribute::event_listener(EventType::MouseLeave, move |_| {
+            if let Some(tid) = h_leave.hover_timer.take() {
+                strata_dom::cancel_timeout(tid);
+            }
+            h_leave.last_hover_cell.set(None);
+            h_leave.clear_ctrl_link();
+            if h_leave.inner.borrow().decorations().hover.visible {
+                h_leave.schedule_hover_hide();
             }
         }),
         Attribute::event_listener(EventType::MouseUp, move |e: Event| {
@@ -2219,11 +2606,15 @@ pub fn render_interactive_editor(
             }
         }));
     }
+    let viewport_cursor_cls = if ctrl_link.is_some() {
+        "cursor-pointer"
+    } else {
+        "cursor-text"
+    };
     let viewport_node = NodeBlueprint::element(
         Tag::Div,
         vec![
-            "flex-1 min-w-0 min-h-0 h-full overflow-hidden select-none relative cursor-text"
-                .to_string(),
+            format!("flex-1 min-w-0 min-h-0 h-full overflow-hidden select-none relative {viewport_cursor_cls}"),
         ],
         viewport_attrs,
         viewport_children,
@@ -2327,6 +2718,8 @@ pub fn render_interactive_editor(
     let on_change_key = options.on_change.clone();
     let on_change_rev_key = options.on_change_revision.clone();
     let h_input = handle.clone();
+    let h_keyup = handle.clone();
+    let h_blur = handle.clone();
     let on_change_input = options.on_change.clone();
     let on_change_rev_input = options.on_change_revision.clone();
     let chg_debounce_key = options.on_change_debounce_ms;
@@ -2370,14 +2763,47 @@ pub fn render_interactive_editor(
                 ),
             ),
             Attribute::event_listener(EventType::KeyDown, move |e: Event| {
-                let (handled, before_edit_rev) = h_key.with_editor_mut(|editor| {
+                if auto_blink_key {
+                    h_key.cancel_blink();
+                    h_key.ensure_blink_timer();
+                }
+                if (e.ctrl_key || e.meta_key)
+                    && !e.shift_key
+                    && !e.alt_key
+                    && matches!(e.key.as_str(), "g" | "G")
+                {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    h_key.open_goto_line();
+                    return;
+                }
+                if matches!(e.key.as_str(), "Escape" | "Esc" | "\u{1b}") {
+                    let closed_ctx = h_key.ui.context_menu_pos.take().is_some();
+                    let closed_goto = h_key.ui.goto_line_open.replace(false);
+                    if closed_ctx || closed_goto {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        h_key.notify();
+                        return;
+                    }
+                }
+                let (handled, before_edit_rev, focus_find) = h_key.with_editor_mut(|editor| {
                     let before_edit_rev = editor.edit_revision();
                     let handled = editor.handle_key_event(&e);
-                    (handled, before_edit_rev)
+                    let focus_find = handled
+                        && (e.ctrl_key || e.meta_key)
+                        && !e.shift_key
+                        && !e.alt_key
+                        && matches!(e.key.as_str(), "f" | "F" | "h" | "H")
+                        && editor.search().is_open;
+                    (handled, before_edit_rev, focus_find)
                 });
                 if handled {
                     e.prevent_default();
                     e.stop_propagation();
+                    if focus_find {
+                        strata_dom::hooks::request_focus_by_id(h_key.find_input_dom_id());
+                    }
                     h_key.flush_intelligence_requests(
                         reg_key.as_ref(),
                         doc_uri_key.as_deref(),
@@ -2393,7 +2819,24 @@ pub fn render_interactive_editor(
                     );
                 }
             }),
+            Attribute::event_listener(EventType::KeyUp, move |e: Event| {
+                if matches!(e.key.as_str(), "Control" | "Meta" | "Super")
+                    || !(e.ctrl_key || e.meta_key)
+                {
+                    h_keyup.clear_ctrl_link();
+                }
+            }),
+            Attribute::event_listener(EventType::Blur, move |_| {
+                h_blur.clear_ctrl_link();
+                if h_blur.ui.context_menu_pos.take().is_some() {
+                    h_blur.notify();
+                }
+            }),
             Attribute::event_listener(EventType::Input, move |e: Event| {
+                if auto_blink_input {
+                    h_input.cancel_blink();
+                    h_input.ensure_blink_timer();
+                }
                 let (handled, before_edit_rev) = h_input.with_editor_mut(|editor| {
                     let before_edit_rev = editor.edit_revision();
                     let handled = editor.handle_input_event(&e);
@@ -2455,72 +2898,41 @@ fn char_slice_to_str(s: &str, start_char: usize, end_char: usize) -> &str {
     }
 }
 
-/// Cached monospace character width in pixels keyed by `font_size.to_bits()`.
+/// Monospace character advance width in pixels using the registered `FONT_MONO` face.
 fn cached_mono_char_width(font_size: f32) -> f32 {
-    thread_local! {
-        static MONO_CW_CACHE: RefCell<[(u32, f32); 8]> = const { RefCell::new([(0, 0.0); 8]) };
-        static MONO_CW_NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    let key = font_size.to_bits();
-    if let Some(hit) = MONO_CW_CACHE.with(|c| {
-        c.borrow()
-            .iter()
-            .find(|&&(k, w)| k == key && w > 0.0)
-            .map(|&(_, w)| w)
-    }) {
-        return hit;
-    }
-    let ifc = strata_layout::InlineFormattingContext::new();
-    let options = strata_layout::InlineLayoutOptions {
-        font_size,
-        line_height: Some(font_size),
-        max_width: None,
-        white_space: strata_layout::WhiteSpaceMode::Pre,
-        vertical_align: strata_layout::VerticalAlignment::Baseline,
-        is_monospace: true,
-        exclusion_space: None,
-        bfc_offset_y: 0.0,
-    };
-    let cw = ifc.layout_text("MMMMMMMMMM", &options).total_width / 10.0;
-    if cw.is_finite() && cw > 0.0 {
-        MONO_CW_CACHE.with(|c| {
-            let idx = MONO_CW_NEXT.with(|n| {
-                let i = n.get();
-                n.set((i + 1) % 8);
-                i
-            });
-            c.borrow_mut()[idx] = (key, cw);
-        });
-    }
-    cw
+    crate::code_editor::mono_char_width_at(font_size)
 }
 
-/// Width in px of `prefix` laid out in the monospace face (no wrapping).
+/// Width in px of `prefix` laid out in the monospace face (`FONT_MONO`, no wrapping).
 fn measure_mono_prefix_width(prefix: &str, font_size: f32) -> f32 {
-    if prefix.is_empty() {
-        return 0.0;
-    }
-    if prefix.is_ascii() && !prefix.as_bytes().contains(&b'\t') {
-        return prefix.len() as f32 * cached_mono_char_width(font_size);
-    }
-    let ifc = strata_layout::InlineFormattingContext::new();
-    let options = strata_layout::InlineLayoutOptions {
-        font_size,
-        line_height: Some(font_size),
-        max_width: None,
-        white_space: strata_layout::WhiteSpaceMode::Pre,
-        vertical_align: strata_layout::VerticalAlignment::Baseline,
-        is_monospace: true,
-        exclusion_space: None,
-        bfc_offset_y: 0.0,
-    };
-    ifc.layout_text(prefix, &options).total_width
+    crate::code_editor::measure_mono_text_width(prefix, font_size)
 }
 
-fn make_code_span(text: String, style: Option<&str>) -> NodeBlueprint {
-    let attrs = match style {
-        Some(st) if !st.is_empty() => vec![Attribute::property("style", st.to_string())],
-        _ => Vec::new(),
+/// Width in px that a source slice must advance (`N * char_width` for plain ASCII), or `None`
+/// when the slice contains tabs / non-ASCII glyphs that need real shaping.
+fn exact_ascii_span_width(src: &str, font_size: f32) -> Option<f32> {
+    if !src.is_empty() && src.is_ascii() && !src.as_bytes().contains(&b'\t') {
+        Some(measure_mono_prefix_width(src, font_size))
+    } else {
+        None
+    }
+}
+
+fn make_code_span(text: String, style: Option<&str>, width_px: Option<f32>) -> NodeBlueprint {
+    let mut css = style.unwrap_or("").trim().to_string();
+    if let Some(w) = width_px.filter(|w| w.is_finite() && *w > 0.0) {
+        if !css.is_empty() && !css.ends_with(';') {
+            css.push(';');
+        }
+        if !css.is_empty() {
+            css.push(' ');
+        }
+        css.push_str(&format!("width: {w:.3}px;"));
+    }
+    let attrs = if css.is_empty() {
+        Vec::new()
+    } else {
+        vec![Attribute::property("style", css)]
     };
     NodeBlueprint::element(
         Tag::Span,
@@ -2691,6 +3103,34 @@ fn build_themed_line_spans(
     caret_visible: bool,
     cursor_style: &str,
 ) -> Vec<NodeBlueprint> {
+    build_themed_line_spans_ex(
+        line_text, tokens, theme, search_matches, active_search_idx, selections,
+        matching_bracket_col, carets, line_diag_spans, color_swatches, inlay_hints, line_height,
+        render_whitespace, render_control_chars, font_size, caret_visible, cursor_style, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_themed_line_spans_ex(
+    line_text: &str,
+    tokens: &[SyntaxToken],
+    theme: &EditorTheme,
+    search_matches: &[(usize, &crate::search::SearchMatch)],
+    active_search_idx: usize,
+    selections: &[(usize, usize)],
+    matching_bracket_col: Option<usize>,
+    carets: &[usize],
+    line_diag_spans: &[(usize, usize, DiagnosticSeverity)],
+    color_swatches: &[&DetectedColor],
+    inlay_hints: &[&InlayHint],
+    line_height: f32,
+    render_whitespace: RenderWhitespace,
+    render_control_chars: bool,
+    font_size: f32,
+    caret_visible: bool,
+    cursor_style: &str,
+    ctrl_link_span: Option<(usize, usize)>,
+) -> Vec<NodeBlueprint> {
     let needs_char_vec = matches!(
         render_whitespace,
         RenderWhitespace::All | RenderWhitespace::Trailing | RenderWhitespace::Boundary
@@ -2727,6 +3167,14 @@ fn build_themed_line_spans(
 
     let decorate_style = |base: String, char_start: usize, char_end: usize| -> String {
         let mut style = base;
+        if let Some((ls, le)) = ctrl_link_span {
+            if char_start < le && char_end > ls {
+                style.push_str(&format!(
+                    " text-decoration: underline; color: {};",
+                    theme.tok_link
+                ));
+            }
+        }
         if let Some(sev) = line_diag_spans
             .iter()
             .filter(|&&(ds, de, _)| char_start < de && char_end > ds)
@@ -2800,6 +3248,10 @@ fn build_themed_line_spans(
     for &(ds, de, _) in line_diag_spans {
         split_cols.push(ds.min(line_chars));
         split_cols.push(de.min(line_chars));
+    }
+    if let Some((ls, le)) = ctrl_link_span {
+        split_cols.push(ls.min(line_chars));
+        split_cols.push(le.min(line_chars));
     }
     split_cols.sort_unstable();
     split_cols.dedup();
@@ -2882,21 +3334,30 @@ fn build_themed_line_spans(
             Vec::new(),
         )
     };
+    let col_x = |c: usize, include_at_col: bool| -> f32 {
+        pad_left
+            + measure_mono_prefix_width(char_slice_to_str(line_text, 0, c), font_size)
+            + crate::code_editor::inlay_width_offset_for_col(
+                inlay_hints,
+                c,
+                include_at_col,
+                line_chars,
+            )
+    };
     for &(idx, m) in search_matches {
         let (s_col, e_col) = (m.start.col.min(line_chars), m.end.col.min(line_chars));
         if e_col <= s_col {
             continue;
         }
         let bg = if idx == active_search_idx { &theme.find_active_bg } else { &theme.find_match_bg };
-        let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
-        let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
+        let x0 = col_x(s_col, true);
+        let x1 = col_x(e_col, false);
         overlays.push(overlay("data-editor-search-match", format!("{s_col}-{e_col}"), x0, x1, bg));
     }
     if let Some(b_col) = matching_bracket_col {
         if b_col < line_chars {
-            let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, b_col), font_size);
-            let x1 = pad_left
-                + measure_mono_prefix_width(char_slice_to_str(line_text, 0, (b_col + 1).min(line_chars)), font_size);
+            let x0 = col_x(b_col, true);
+            let x1 = col_x((b_col + 1).min(line_chars), false);
             overlays.push(overlay("data-editor-bracket-match", b_col.to_string(), x0, x1, &theme.bracket_match_bg));
         }
     }
@@ -2905,8 +3366,8 @@ fn build_themed_line_spans(
         if e_col <= s_col {
             continue;
         }
-        let x0 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, s_col), font_size);
-        let x1 = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, e_col), font_size);
+        let x0 = col_x(s_col, true);
+        let x1 = col_x(e_col, false);
         overlays.push(NodeBlueprint::element(
             Tag::Div,
             vec!["absolute top-0 bottom-0 pointer-events-none z-0".to_string()],
@@ -2949,7 +3410,11 @@ fn build_themed_line_spans(
                         render_whitespace,
                         render_control_chars,
                     );
-                    nodes.push(make_code_span(rendered, Some(style.as_str())));
+                    nodes.push(make_code_span(
+                        rendered,
+                        Some(style.as_str()),
+                        exact_ascii_span_width(piece, font_size),
+                    ));
                 }
             }
             emit_point(&mut nodes, points[pt_idx].2);
@@ -2959,6 +3424,7 @@ fn build_themed_line_spans(
 
         if local_start == 0 {
             if !text.is_empty() {
+                let src_w = exact_ascii_span_width(&text, font_size);
                 let rendered = if needs_char_vec {
                     transform_display_chars(
                         &text,
@@ -2973,7 +3439,7 @@ fn build_themed_line_spans(
                 } else {
                     text
                 };
-                nodes.push(make_code_span(rendered, Some(style.as_str())));
+                nodes.push(make_code_span(rendered, Some(style.as_str()), src_w));
             }
         } else if local_start < run_len {
             let tail = char_slice_to_str(&text, local_start, run_len);
@@ -2992,7 +3458,11 @@ fn build_themed_line_spans(
                 } else {
                     tail.to_string()
                 };
-                nodes.push(make_code_span(rendered, Some(style.as_str())));
+                nodes.push(make_code_span(
+                    rendered,
+                    Some(style.as_str()),
+                    exact_ascii_span_width(tail, font_size),
+                ));
             }
         }
     }
@@ -3009,14 +3479,14 @@ fn build_themed_line_spans(
         out.push(NodeBlueprint::element(
             Tag::Div,
             vec!["relative z-10 flex items-center whitespace-pre shrink-0 pointer-events-none".to_string()],
-            Vec::new(),
+            vec![Attribute::property("data-editor-line-text", "true")],
             nodes,
         ));
     }
     let mut nodes = out;
 
     for c in clamped_carets {
-        let left_px = pad_left + measure_mono_prefix_width(char_slice_to_str(line_text, 0, c), font_size);
+        let left_px = col_x(c, false);
         nodes.push(make_caret_anchor_abs(
             c,
             left_px,
@@ -3055,6 +3525,7 @@ fn build_find_replace_bar(
     let h_next = handle.clone();
     let h_close = handle.clone();
     let h_find_key = handle.clone();
+    let h_bar_esc = handle.clone();
 
     let toggle_btn = |label: &str, title: &str, active: bool, attr: &str, on_click: Box<dyn Fn(Event)>| {
         let style = if active {
@@ -3070,7 +3541,7 @@ fn build_find_replace_bar(
         };
         NodeBlueprint::element(
             Tag::Button,
-            vec!["px-1 py-0.5 text-[11px] font-mono rounded-[3px] border cursor-pointer whitespace-nowrap shrink-0 hover:bg-white/10".to_string()],
+            vec!["px-1 py-0.5 text-[11px] font-sans rounded-[3px] border cursor-pointer whitespace-nowrap shrink-0 hover:bg-white/10".to_string()],
             vec![
                 Attribute::property("data-find-action", attr),
                 Attribute::property("title", title),
@@ -3100,8 +3571,10 @@ fn build_find_replace_bar(
         vec![
             NodeBlueprint::element(
                 Tag::Input,
-                vec!["flex-1 min-w-[84px] px-1 py-0.5 text-xs font-mono bg-transparent border-0 outline-none".to_string()],
+                vec!["flex-1 min-w-[84px] px-1 py-0.5 text-xs font-sans bg-transparent border-0 outline-none".to_string()],
                 vec![
+                    Attribute::property("id", handle.find_input_dom_id()),
+                    Attribute::property("autofocus", "true"),
                     Attribute::property("type", "text"),
                     Attribute::property("placeholder", "Find"),
                     Attribute::property("value", search.query.clone()),
@@ -3110,12 +3583,13 @@ fn build_find_replace_bar(
                     Attribute::event_listener(EventType::MouseDown, |e: Event| {
                         e.stop_propagation();
                     }),
-                    Attribute::value_listener(EventType::Input, move |val: String| {
-                        h_query.with_editor_mut(|editor| editor.set_find_query(val));
+                    Attribute::event_listener(EventType::Input, move |e: Event| {
+                        e.stop_propagation();
+                        h_query.with_editor_mut(|editor| editor.set_find_query(e.value.clone()));
                     }),
                     Attribute::event_listener(EventType::KeyDown, move |e: Event| {
                         match e.key.as_str() {
-                            "Escape" => {
+                            "Escape" | "Esc" | "\u{1b}" => {
                                 e.prevent_default();
                                 e.stop_propagation();
                                 h_find_key.with_editor_mut(CodeEditor::close_find);
@@ -3190,7 +3664,7 @@ fn build_find_replace_bar(
             find_input_box,
             NodeBlueprint::element(
                 Tag::Span,
-                vec!["text-[11px] font-mono px-1 min-w-[60px] text-center select-none whitespace-nowrap shrink-0".to_string()],
+                vec!["text-[11px] font-sans px-1 min-w-[60px] text-center select-none whitespace-nowrap shrink-0".to_string()],
                 vec![
                     Attribute::property("data-find-status", "true"),
                     Attribute::property("style", format!("color: {};", theme.gutter_active_fg)),
@@ -3259,7 +3733,7 @@ fn build_find_replace_bar(
             vec![
                 NodeBlueprint::element(
                     Tag::Input,
-                    vec!["flex-1 min-w-[84px] px-1 py-0.5 text-xs font-mono bg-transparent border-0 outline-none".to_string()],
+                    vec!["flex-1 min-w-[84px] px-1 py-0.5 text-xs font-sans bg-transparent border-0 outline-none".to_string()],
                     vec![
                         Attribute::property("type", "text"),
                         Attribute::property("placeholder", "Replace"),
@@ -3269,12 +3743,15 @@ fn build_find_replace_bar(
                         Attribute::event_listener(EventType::MouseDown, |e: Event| {
                             e.stop_propagation();
                         }),
-                        Attribute::value_listener(EventType::Input, move |val: String| {
-                            h_repl_in.with_editor_mut(|editor| editor.set_replace_text(val));
+                        Attribute::event_listener(EventType::Input, move |e: Event| {
+                            e.stop_propagation();
+                            h_repl_in.with_editor_mut(|editor| {
+                                editor.set_replace_text(e.value.clone());
+                            });
                         }),
                         Attribute::event_listener(EventType::KeyDown, move |e: Event| {
                             match e.key.as_str() {
-                                "Escape" => {
+                                "Escape" | "Esc" | "\u{1b}" => {
                                     e.prevent_default();
                                     e.stop_propagation();
                                     h_repl_key.with_editor_mut(CodeEditor::close_find);
@@ -3372,7 +3849,7 @@ fn build_find_replace_bar(
 
     let replace_chevron = NodeBlueprint::element(
         Tag::Button,
-        vec!["w-4 self-stretch flex items-center justify-center text-[11px] font-mono bg-transparent border-0 rounded-[3px] cursor-pointer shrink-0 hover:bg-white/10".to_string()],
+        vec!["w-4 h-6 self-start flex items-center justify-center text-[11px] font-sans bg-transparent border-0 rounded-[3px] cursor-pointer shrink-0 hover:bg-white/10".to_string()],
         vec![
             Attribute::property("data-find-action", "toggle-replace"),
             Attribute::property("title", "Toggle Replace"),
@@ -3392,7 +3869,7 @@ fn build_find_replace_bar(
 
     NodeBlueprint::element(
         Tag::Div,
-        vec!["absolute top-1 right-4 z-30 w-[412px] max-w-[94%] px-1.5 py-1.5 rounded-[4px] border shadow-xl flex items-start gap-1 cursor-default".to_string()],
+        vec!["absolute top-1 right-4 z-30 w-[412px] max-w-[94%] px-1.5 py-1.5 rounded-[4px] border shadow-xl flex items-start gap-1 cursor-default font-sans".to_string()],
         vec![
             Attribute::property("data-find-replace-bar", "true"),
             Attribute::property(
@@ -3405,6 +3882,16 @@ fn build_find_replace_bar(
             Attribute::event_listener(EventType::MouseDown, |e: Event| {
                 e.stop_propagation();
             }),
+            Attribute::event_listener(EventType::Input, |e: Event| {
+                e.stop_propagation();
+            }),
+            Attribute::event_listener(EventType::KeyDown, move |e: Event| {
+                if matches!(e.key.as_str(), "Escape" | "Esc" | "\u{1b}") {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    h_bar_esc.with_editor_mut(CodeEditor::close_find);
+                }
+            }),
         ],
         vec![
             replace_chevron,
@@ -3413,6 +3900,770 @@ fn build_find_replace_bar(
                 vec!["flex-1 min-w-0 flex flex-col".to_string()],
                 Vec::new(),
                 rows,
+            ),
+        ],
+    )
+}
+
+fn strip_hover_heading_decor(line: &str) -> &str {
+    let mut s = line.trim().trim_start_matches('#').trim();
+    loop {
+        if let Some(inner) = s.strip_prefix("**").and_then(|v| v.strip_suffix("**")) {
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_prefix('`').and_then(|v| v.strip_suffix('`')) {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn is_markdown_hr(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3
+        && (t.chars().all(|c| c == '-')
+            || t.chars().all(|c| c == '*')
+            || t.chars().all(|c| c == '_'))
+}
+
+fn parse_hover_inline_spans(text: &str) -> Vec<NodeBlueprint> {
+    let push_plain = |nodes: &mut Vec<NodeBlueprint>, slice: &str| {
+        let trimmed = slice.trim_matches(' ');
+        if !trimmed.is_empty() {
+            nodes.push(NodeBlueprint::text(trimmed));
+        }
+    };
+    let mut nodes = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let tick_pos = rest.find('`');
+        let bold_pos = rest.find("**");
+        let next = match (tick_pos, bold_pos) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, true))
+                } else {
+                    Some((b, false))
+                }
+            }
+            (Some(a), None) => Some((a, true)),
+            (None, Some(b)) => Some((b, false)),
+            (None, None) => None,
+        };
+        let Some((idx, is_code)) = next else {
+            push_plain(&mut nodes, rest);
+            break;
+        };
+        if idx > 0 {
+            push_plain(&mut nodes, &rest[..idx]);
+        }
+        if is_code {
+            let after = &rest[idx + 1..];
+            if let Some(end) = after.find('`') {
+                let code_txt = &after[..end];
+                nodes.push(NodeBlueprint::element(
+                    Tag::Span,
+                    vec!["w-fit inline-flex font-mono text-[11.5px] leading-snug px-1 py-0 rounded".to_string()],
+                    vec![
+                        Attribute::property("data-hover-inline-code", "true"),
+                        Attribute::property("style", "background-color: rgba(128,128,128,0.16);"),
+                    ],
+                    vec![NodeBlueprint::text(code_txt)],
+                ));
+                rest = &after[end + 1..];
+            } else {
+                nodes.push(NodeBlueprint::text("`"));
+                rest = after;
+            }
+        } else {
+            let after = &rest[idx + 2..];
+            if let Some(end) = after.find("**") {
+                let bold_txt = &after[..end];
+                nodes.push(NodeBlueprint::element(
+                    Tag::Span,
+                    vec!["w-fit inline-flex font-semibold leading-snug".to_string()],
+                    Vec::new(),
+                    vec![NodeBlueprint::text(bold_txt)],
+                ));
+                rest = &after[end + 2..];
+            } else {
+                nodes.push(NodeBlueprint::text("**"));
+                rest = after;
+            }
+        }
+    }
+    if nodes.is_empty() {
+        nodes.push(NodeBlueprint::text(""));
+    }
+    nodes
+}
+
+fn highlight_hover_code_line(
+    line: &str,
+    lang_tag: &str,
+    theme: &EditorTheme,
+) -> NodeBlueprint {
+    #[cfg(feature = "builtin-syntax")]
+    {
+        let lang = Language::from_extension(lang_tag);
+        if !lang_tag.is_empty() && lang != Language::PlainText {
+            let tokens = crate::syntax::SyntaxHighlighter::tokenize_line_lexical(line, lang);
+            if !tokens.is_empty() {
+                let total_chars = line.chars().count();
+                let mut kids = Vec::with_capacity(tokens.len() * 2);
+                let gap_span = |text: &str| {
+                    NodeBlueprint::element(
+                        Tag::Span,
+                        vec!["whitespace-pre".to_string()],
+                        Vec::new(),
+                        vec![NodeBlueprint::text(text)],
+                    )
+                };
+                let mut col = 0usize;
+                for tok in tokens {
+                    let s = tok.start_col.min(total_chars);
+                    let e = tok.end_col.min(total_chars);
+                    if s > col {
+                        kids.push(gap_span(char_slice_to_str(line, col, s)));
+                    }
+                    if e > s {
+                        kids.push(NodeBlueprint::element(
+                            Tag::Span,
+                            vec!["whitespace-pre".to_string()],
+                            vec![Attribute::property(
+                                "style",
+                                format!("color: {};", theme.token_css(tok.token_type)),
+                            )],
+                            vec![NodeBlueprint::text(char_slice_to_str(line, s, e))],
+                        ));
+                    }
+                    col = col.max(e);
+                }
+                if col < total_chars {
+                    kids.push(gap_span(char_slice_to_str(line, col, total_chars)));
+                }
+                return NodeBlueprint::element(
+                    Tag::Div,
+                    vec![
+                        "flex flex-row flex-wrap items-baseline whitespace-pre-wrap break-words leading-snug shrink-0"
+                            .to_string(),
+                    ],
+                    vec![Attribute::property(
+                        "style",
+                        "overflow-wrap: anywhere; word-break: break-word;",
+                    )],
+                    kids,
+                );
+            }
+        }
+    }
+    let _ = (lang_tag, theme);
+    NodeBlueprint::element(
+        Tag::Div,
+        vec!["whitespace-pre-wrap break-words leading-snug shrink-0".to_string()],
+        vec![Attribute::property(
+            "style",
+            "overflow-wrap: anywhere; word-break: break-word;",
+        )],
+        vec![NodeBlueprint::text(line)],
+    )
+}
+
+fn render_hover_markdown(
+    info: &crate::language::HoverInfo,
+    theme: &EditorTheme,
+) -> Vec<NodeBlueprint> {
+    let mut kids = Vec::new();
+    let title_clean = strip_hover_heading_decor(info.title.trim());
+    let lines: Vec<&str> = info.markdown.lines().collect();
+
+    // Check whether the first non-empty markdown line repeats `info.title`
+    let mut skip_first_non_empty = false;
+    if !title_clean.is_empty() {
+        if let Some(first_non_empty) = lines.iter().copied().find(|l| !l.trim().is_empty()) {
+            let cleaned = strip_hover_heading_decor(first_non_empty);
+            if cleaned.eq_ignore_ascii_case(title_clean) {
+                skip_first_non_empty = true;
+            }
+        }
+    }
+
+    let mut body_nodes = Vec::new();
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+    let mut skipped_title_line = false;
+
+    let flush_para = |para: &mut Vec<&str>, out: &mut Vec<NodeBlueprint>| {
+        if para.is_empty() {
+            return;
+        }
+        for line in para.drain(..) {
+            out.push(NodeBlueprint::element(
+                Tag::Div,
+                vec![
+                    "flex flex-row flex-wrap items-baseline gap-x-1 text-[12px] leading-snug shrink-0"
+                        .to_string(),
+                ],
+                Vec::new(),
+                parse_hover_inline_spans(line),
+            ));
+        }
+    };
+
+    let flush_code = |code: &mut Vec<&str>,
+                      lang_tag: &mut String,
+                      out: &mut Vec<NodeBlueprint>,
+                      theme: &EditorTheme| {
+        let code_children: Vec<NodeBlueprint> = if code.is_empty() {
+            Vec::new()
+        } else {
+            code.drain(..)
+                .map(|ln| highlight_hover_code_line(ln, lang_tag.as_str(), theme))
+                .collect()
+        };
+        let mut attrs = vec![
+            Attribute::property("data-hover-code-block", "true"),
+            Attribute::property(
+                "style",
+                format!(
+                    "background-color: rgba(128,128,128,0.12); color: {}; overflow-wrap: anywhere; word-break: break-word;",
+                    theme.fg
+                ),
+            ),
+        ];
+        if !lang_tag.is_empty() {
+            attrs.push(Attribute::property(
+                "data-hover-code-lang",
+                std::mem::take(lang_tag),
+            ));
+        }
+        out.push(NodeBlueprint::element(
+            Tag::Div,
+            vec!["font-mono text-[11.5px] leading-snug rounded px-2 py-1 my-0.5 whitespace-pre-wrap break-words shrink-0 flex flex-col".to_string()],
+            attrs,
+            code_children,
+        ));
+    };
+
+    for raw_line in lines {
+        if skip_first_non_empty && !skipped_title_line {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            skipped_title_line = true;
+            continue;
+        }
+
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.starts_with("```") {
+            flush_para(&mut para_lines, &mut body_nodes);
+            if in_code_block {
+                flush_code(&mut code_lines, &mut code_lang, &mut body_nodes, theme);
+                in_code_block = false;
+            } else {
+                code_lang = trimmed_start
+                    .trim_start_matches('`')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                in_code_block = true;
+            }
+            continue;
+        }
+        if in_code_block {
+            code_lines.push(raw_line);
+            continue;
+        }
+        if raw_line.trim().is_empty() {
+            flush_para(&mut para_lines, &mut body_nodes);
+            continue;
+        }
+        if is_markdown_hr(raw_line) {
+            flush_para(&mut para_lines, &mut body_nodes);
+            body_nodes.push(NodeBlueprint::element(
+                Tag::Div,
+                vec!["border-t my-1 opacity-50 shrink-0".to_string()],
+                vec![
+                    Attribute::property("data-hover-hr", "true"),
+                    Attribute::property("style", format!("border-color: {};", theme.panel_border)),
+                ],
+                Vec::new(),
+            ));
+            continue;
+        }
+        if trimmed_start.starts_with('#') {
+            let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
+            let rest = &trimmed_start[hashes..];
+            if hashes <= 6 && (rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+                flush_para(&mut para_lines, &mut body_nodes);
+                let heading_txt = rest.trim();
+                if !heading_txt.is_empty() {
+                    body_nodes.push(NodeBlueprint::element(
+                        Tag::Div,
+                        vec!["flex flex-row flex-wrap items-baseline gap-x-1 font-semibold text-[12px] leading-snug shrink-0".to_string()],
+                        vec![
+                            Attribute::property("data-hover-heading", "true"),
+                            Attribute::property("style", format!("color: {};", theme.caret)),
+                        ],
+                        parse_hover_inline_spans(heading_txt),
+                    ));
+                }
+                continue;
+            }
+        }
+        para_lines.push(raw_line);
+    }
+
+    if in_code_block {
+        flush_code(&mut code_lines, &mut code_lang, &mut body_nodes, theme);
+    } else {
+        flush_para(&mut para_lines, &mut body_nodes);
+    }
+
+    if !title_clean.is_empty() {
+        let title_cls = if body_nodes.is_empty() {
+            "font-semibold font-mono text-[12px] leading-snug shrink-0"
+        } else {
+            "font-semibold font-mono text-[12px] leading-snug pb-1 mb-0.5 border-b shrink-0"
+        };
+        kids.push(NodeBlueprint::element(
+            Tag::Div,
+            vec![title_cls.to_string()],
+            vec![
+                Attribute::property("data-hover-title", "true"),
+                Attribute::property(
+                    "style",
+                    format!("border-color: {}; color: {};", theme.panel_border, theme.caret),
+                ),
+            ],
+            vec![NodeBlueprint::text(title_clean)],
+        ));
+    }
+    kids.extend(body_nodes);
+    kids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_default_context_menu(
+    handle: &CodeEditorHandle,
+    theme: &EditorTheme,
+    menu_x: f32,
+    menu_y: f32,
+    viewport_height: f32,
+    registry: Option<LanguageRegistry>,
+    document_uri: Option<String>,
+    workspace_root: Option<String>,
+    on_goto_definition: Option<Rc<dyn Fn(SourceLocation)>>,
+    on_change: Option<Rc<dyn Fn(String)>>,
+    on_change_revision: Option<Rc<dyn Fn(u64)>>,
+    on_change_debounce_ms: Option<u64>,
+    diagnostics_debounce_ms: Option<u64>,
+) -> NodeBlueprint {
+    let left_px = menu_x.clamp(8.0, 520.0);
+    let mut rows: Vec<NodeBlueprint> = Vec::new();
+
+    let divider = || {
+        NodeBlueprint::element(
+            Tag::Div,
+            vec!["my-1 border-t".to_string()],
+            vec![Attribute::property(
+                "style",
+                format!("border-color: {};", theme.panel_border),
+            )],
+            Vec::new(),
+        )
+    };
+
+    let make_item = |action_id: &str,
+                     label: &str,
+                     shortcut: &str,
+                     on_act: Rc<dyn Fn(&CodeEditorHandle)>| {
+        let h_click = handle.clone();
+        let aid = action_id.to_string();
+        NodeBlueprint::element(
+            Tag::Button,
+            vec![
+                "w-full flex items-center justify-between gap-4 px-3 py-1 text-left text-xs font-sans bg-transparent border-0 cursor-pointer hover:bg-white/10"
+                    .to_string(),
+            ],
+            vec![
+                Attribute::property("data-context-menu-action", aid),
+                Attribute::property("style", format!("color: {};", theme.fg)),
+                Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                    e.stop_propagation();
+                }),
+                Attribute::event_listener(EventType::Click, move |e: Event| {
+                    e.stop_propagation();
+                    h_click.ui.context_menu_pos.set(None);
+                    on_act(&h_click);
+                    h_click.notify();
+                }),
+            ],
+            vec![
+                NodeBlueprint::element(
+                    Tag::Span,
+                    vec!["whitespace-nowrap".to_string()],
+                    Vec::new(),
+                    vec![NodeBlueprint::text(label)],
+                ),
+                NodeBlueprint::element(
+                    Tag::Span,
+                    vec!["text-[11px] opacity-65 whitespace-nowrap font-sans".to_string()],
+                    vec![Attribute::property(
+                        "style",
+                        format!("color: {};", theme.gutter_fg),
+                    )],
+                    vec![NodeBlueprint::text(shortcut)],
+                ),
+            ],
+        )
+    };
+
+    {
+        let reg = registry.clone();
+        let uri = document_uri.clone();
+        let ws = workspace_root.clone();
+        let on_def = on_goto_definition.clone();
+        rows.push(make_item(
+            "goto_definition",
+            "Go to Definition",
+            "F12",
+            Rc::new(move |h| {
+                h.with_editor_mut(|ed| {
+                    let pos = ed.cursors().primary().focus;
+                    ed.push_intelligence_request(EditorIntelligenceRequest::Definition { pos });
+                });
+                h.flush_intelligence_requests(
+                    reg.as_ref(),
+                    uri.as_deref(),
+                    ws.as_deref(),
+                    on_def.as_ref(),
+                );
+            }),
+        ));
+    }
+    rows.push(divider());
+    {
+        let oc = on_change.clone();
+        let ocr = on_change_revision.clone();
+        rows.push(make_item(
+            "cut",
+            "Cut",
+            "Ctrl+X",
+            Rc::new(move |h| {
+                let before_rev = h.with_editor_mut(|ed| {
+                    let r = ed.edit_revision();
+                    let _ = ed.cut_selection();
+                    r
+                });
+                h.notify_edit_change(
+                    before_rev,
+                    oc.as_ref(),
+                    ocr.as_ref(),
+                    on_change_debounce_ms,
+                    diagnostics_debounce_ms,
+                );
+            }),
+        ));
+    }
+    rows.push(make_item(
+        "copy",
+        "Copy",
+        "Ctrl+C",
+        Rc::new(|h| {
+            let _ = h.inner.borrow().copy_selection();
+        }),
+    ));
+    {
+        let oc = on_change.clone();
+        let ocr = on_change_revision.clone();
+        rows.push(make_item(
+            "paste",
+            "Paste",
+            "Ctrl+V",
+            Rc::new(move |h| {
+                if let Some(clip) = strata_dom::clipboard::get_clipboard_text() {
+                    let before_rev = h.with_editor_mut(|ed| {
+                        let r = ed.edit_revision();
+                        let _ = ed.paste_text(&clip);
+                        r
+                    });
+                    h.notify_edit_change(
+                        before_rev,
+                        oc.as_ref(),
+                        ocr.as_ref(),
+                        on_change_debounce_ms,
+                        diagnostics_debounce_ms,
+                    );
+                }
+            }),
+        ));
+    }
+    rows.push(make_item(
+        "select_all",
+        "Select All",
+        "Ctrl+A",
+        Rc::new(|h| {
+            h.with_editor_mut(CodeEditor::select_all);
+        }),
+    ));
+    rows.push(divider());
+    {
+        let oc = on_change.clone();
+        let ocr = on_change_revision.clone();
+        rows.push(make_item(
+            "toggle_line_comment",
+            "Toggle Line Comment",
+            "Ctrl+/",
+            Rc::new(move |h| {
+                let before_rev = h.with_editor_mut(|ed| {
+                    let r = ed.edit_revision();
+                    ed.toggle_line_comment();
+                    r
+                });
+                h.notify_edit_change(
+                    before_rev,
+                    oc.as_ref(),
+                    ocr.as_ref(),
+                    on_change_debounce_ms,
+                    diagnostics_debounce_ms,
+                );
+            }),
+        ));
+    }
+    {
+        let oc = on_change.clone();
+        let ocr = on_change_revision.clone();
+        rows.push(make_item(
+            "toggle_block_comment",
+            "Toggle Block Comment",
+            "Shift+Alt+A",
+            Rc::new(move |h| {
+                let before_rev = h.with_editor_mut(|ed| {
+                    let r = ed.edit_revision();
+                    ed.toggle_block_comment();
+                    r
+                });
+                h.notify_edit_change(
+                    before_rev,
+                    oc.as_ref(),
+                    ocr.as_ref(),
+                    on_change_debounce_ms,
+                    diagnostics_debounce_ms,
+                );
+            }),
+        ));
+    }
+    {
+        let reg = registry;
+        let uri = document_uri;
+        let ws = workspace_root;
+        let on_def = on_goto_definition;
+        let oc = on_change;
+        let ocr = on_change_revision;
+        rows.push(make_item(
+            "format_document",
+            "Format Document",
+            "Shift+Alt+F",
+            Rc::new(move |h| {
+                let before_rev = h.with_editor_mut(|ed| {
+                    let r = ed.edit_revision();
+                    ed.push_intelligence_request(EditorIntelligenceRequest::FormatDocument);
+                    r
+                });
+                h.flush_intelligence_requests(
+                    reg.as_ref(),
+                    uri.as_deref(),
+                    ws.as_deref(),
+                    on_def.as_ref(),
+                );
+                h.notify_edit_change(
+                    before_rev,
+                    oc.as_ref(),
+                    ocr.as_ref(),
+                    on_change_debounce_ms,
+                    diagnostics_debounce_ms,
+                );
+            }),
+        ));
+    }
+    rows.push(make_item(
+        "change_all_occurrences",
+        "Change All Occurrences",
+        "Ctrl+F2",
+        Rc::new(|h| {
+            h.with_editor_mut(|ed| {
+                let _ = ed.select_all_occurrences();
+            });
+        }),
+    ));
+    rows.push(divider());
+    rows.push(make_item(
+        "fold_all",
+        "Fold All",
+        "",
+        Rc::new(|h| {
+            h.with_editor_mut(CodeEditor::fold_all);
+        }),
+    ));
+    rows.push(make_item(
+        "unfold_all",
+        "Unfold All",
+        "",
+        Rc::new(|h| {
+            h.with_editor_mut(CodeEditor::unfold_all);
+        }),
+    ));
+
+    let (item_count, divider_count) = rows.iter().fold((0usize, 0usize), |(items, divs), r| {
+        if matches!(r, NodeBlueprint::Element { tag: Tag::Button, .. }) {
+            (items + 1, divs)
+        } else {
+            (items, divs + 1)
+        }
+    });
+    const MENU_MARGIN: f32 = 6.0;
+    let max_menu_h = (viewport_height - 2.0 * MENU_MARGIN).max(80.0);
+    let raw_menu_h = item_count as f32 * 26.0 + divider_count as f32 * 9.0 + 12.0;
+    let menu_h = raw_menu_h.min(max_menu_h);
+    let top_px = if menu_y + menu_h + MENU_MARGIN <= viewport_height {
+        menu_y.max(MENU_MARGIN)
+    } else {
+        (menu_y - menu_h).clamp(
+            MENU_MARGIN,
+            (viewport_height - menu_h - MENU_MARGIN).max(MENU_MARGIN),
+        )
+    };
+
+    NodeBlueprint::element(
+        Tag::Div,
+        vec![
+            "absolute rounded border py-1 shadow-lg z-40 min-w-[210px] font-sans text-xs flex flex-col overflow-y-auto"
+                .to_string(),
+        ],
+        vec![
+            Attribute::property("data-editor-context-menu", "true"),
+            Attribute::property(
+                "style",
+                format!(
+                    "top: {:.1}px; left: {:.1}px; max-height: {:.1}px; background-color: {}; color: {}; border-color: {};",
+                    top_px, left_px, max_menu_h, theme.panel_bg, theme.fg, theme.panel_border
+                ),
+            ),
+            Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                e.stop_propagation();
+            }),
+            Attribute::event_listener(EventType::MouseMove, |e: Event| {
+                e.stop_propagation();
+            }),
+            Attribute::event_listener(EventType::Wheel, |e: Event| {
+                e.stop_propagation();
+            }),
+        ],
+        rows,
+    )
+}
+
+fn build_goto_line_bar(
+    handle: &CodeEditorHandle,
+    theme: &EditorTheme,
+    line_count: usize,
+) -> NodeBlueprint {
+    let h_input = handle.clone();
+    let h_key = handle.clone();
+    let h_close = handle.clone();
+    let query = handle.ui.goto_line_query.borrow().clone();
+
+    NodeBlueprint::element(
+        Tag::Div,
+        vec!["absolute top-2 right-3 z-30 flex items-center gap-1.5 rounded border px-2 py-1 shadow-lg font-sans text-xs".to_string()],
+        vec![
+            Attribute::property("data-editor-goto-line-bar", "true"),
+            Attribute::property(
+                "style",
+                format!(
+                    "background-color: {}; color: {}; border-color: {};",
+                    theme.panel_bg, theme.fg, theme.panel_border
+                ),
+            ),
+            Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                e.stop_propagation();
+            }),
+            Attribute::event_listener(EventType::MouseMove, |e: Event| {
+                e.stop_propagation();
+            }),
+            Attribute::event_listener(EventType::Wheel, |e: Event| {
+                e.stop_propagation();
+            }),
+        ],
+        vec![
+            NodeBlueprint::element(
+                Tag::Input,
+                vec!["font-sans text-xs px-1.5 py-0.5 rounded border outline-none min-w-[180px]".to_string()],
+                vec![
+                    Attribute::property("id", handle.goto_line_input_dom_id()),
+                    Attribute::property("data-goto-line-input", "true"),
+                    Attribute::property("autofocus", "true"),
+                    Attribute::property("type", "text"),
+                    Attribute::property(
+                        "placeholder",
+                        format!("Go to line (1–{})[:col]", line_count.max(1)),
+                    ),
+                    Attribute::property("value", query),
+                    Attribute::property(
+                        "style",
+                        format!(
+                            "background-color: {}; color: {}; border-color: {};",
+                            theme.bg, theme.fg, theme.panel_border
+                        ),
+                    ),
+                    Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                        e.stop_propagation();
+                    }),
+                    Attribute::event_listener(EventType::Input, move |e: Event| {
+                        e.stop_propagation();
+                        *h_input.ui.goto_line_query.borrow_mut() = e.value.clone();
+                        h_input.notify();
+                    }),
+                    Attribute::event_listener(EventType::KeyDown, move |e: Event| {
+                        e.stop_propagation();
+                        match e.key.as_str() {
+                            "Enter" => {
+                                e.prevent_default();
+                                let q = h_key.ui.goto_line_query.borrow().clone();
+                                h_key.goto_line_query(&q);
+                                h_key.close_goto_line();
+                            }
+                            "Escape" | "Esc" | "\u{1b}" => {
+                                e.prevent_default();
+                                h_key.close_goto_line();
+                            }
+                            _ => {}
+                        }
+                    }),
+                ],
+                Vec::new(),
+            ),
+            NodeBlueprint::element(
+                Tag::Button,
+                vec!["px-1 py-0.5 text-[11px] font-sans rounded border-0 bg-transparent cursor-pointer hover:bg-white/10".to_string()],
+                vec![
+                    Attribute::property("data-goto-line-close", "true"),
+                    Attribute::property("title", "Close (Escape)"),
+                    Attribute::property("style", format!("color: {};", theme.gutter_active_fg)),
+                    Attribute::event_listener(EventType::MouseDown, |e: Event| {
+                        e.stop_propagation();
+                    }),
+                    Attribute::event_listener(EventType::Click, move |e: Event| {
+                        e.stop_propagation();
+                        h_close.close_goto_line();
+                    }),
+                ],
+                vec![NodeBlueprint::text("×")],
             ),
         ],
     )
@@ -3643,5 +4894,898 @@ mod sticky_highlight_tests {
         let dbg = format!("{tree:?}");
         let idx = dbg.find("data-sticky-line").expect("sticky row");
         assert!(dbg[idx..].contains("color: "), "sticky row must carry token colors");
+    }
+}
+
+#[cfg(test)]
+mod find_bar_tests {
+    use super::*;
+
+    fn find_element<'a>(
+        bp: &'a NodeBlueprint,
+        attr_key: &str,
+        attr_val: &str,
+    ) -> Option<&'a NodeBlueprint> {
+        match bp {
+            NodeBlueprint::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                if attributes.iter().any(|a| {
+                    matches!(a, Attribute::Property { key, value } if key == attr_key && value == attr_val)
+                }) {
+                    return Some(bp);
+                }
+                for child in children {
+                    if let Some(found) = find_element(child, attr_key, attr_val) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            NodeBlueprint::Fragment(children) => {
+                for child in children {
+                    if let Some(found) = find_element(child, attr_key, attr_val) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_find_bar_classes(bp: &NodeBlueprint, out: &mut Vec<String>) {
+        match bp {
+            NodeBlueprint::Element {
+                classes, children, ..
+            } => {
+                out.extend(classes.iter().map(str::to_string));
+                for child in children {
+                    collect_find_bar_classes(child, out);
+                }
+            }
+            NodeBlueprint::Fragment(children) => {
+                for child in children {
+                    collect_find_bar_classes(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn prop_value(bp: &NodeBlueprint, key_name: &str) -> Option<String> {
+        if let NodeBlueprint::Element { attributes, .. } = bp {
+            attributes.iter().find_map(|a| match a {
+                Attribute::Property { key, value } if key == key_name => Some(value.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn find_bar_uses_sans_font_and_top_aligned_chevron() {
+        let handle = CodeEditorHandle::new("fn main() {\n    let x = 1;\n}\n", Language::Rust);
+        handle.open_replace();
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+
+        let bar = find_element(&tree, "data-find-replace-bar", "true").expect("find bar");
+        let mut all_classes = Vec::new();
+        collect_find_bar_classes(bar, &mut all_classes);
+        let joined = all_classes.join(" ");
+        assert!(joined.contains("font-sans"), "find bar chrome must use font-sans");
+        assert!(
+            !joined.contains("font-mono"),
+            "find bar chrome must not use font-mono: {joined}"
+        );
+
+        for (attr, val) in [
+            ("data-find-input", "query"),
+            ("data-find-input", "replace"),
+            ("data-find-status", "true"),
+            ("data-find-action", "case"),
+            ("data-find-action", "toggle-replace"),
+        ] {
+            let el = find_element(bar, attr, val).unwrap_or_else(|| panic!("missing {attr}={val}"));
+            let mut cls = Vec::new();
+            collect_find_bar_classes(el, &mut cls);
+            let s = cls.join(" ");
+            assert!(s.contains("font-sans"), "{attr}={val} missing font-sans: {s}");
+            assert!(!s.contains("font-mono"), "{attr}={val} must not have font-mono: {s}");
+        }
+
+        let chevron = find_element(bar, "data-find-action", "toggle-replace").expect("chevron");
+        if let NodeBlueprint::Element { classes, .. } = chevron {
+            let s = classes.join(" ");
+            assert!(s.contains("h-6") && s.contains("self-start"), "chevron classes: {s}");
+            assert!(!s.contains("self-stretch"), "chevron must not self-stretch: {s}");
+        }
+    }
+
+    #[test]
+    fn find_and_replace_inputs_stop_input_propagation_and_have_autofocus() {
+        let initial = "alpha beta\n";
+        let handle = CodeEditorHandle::new(initial, Language::PlainText);
+        handle.open_replace();
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+
+        let query_input = find_element(&tree, "data-find-input", "query").expect("query input");
+        assert_eq!(prop_value(query_input, "autofocus").as_deref(), Some("true"));
+        assert_eq!(
+            prop_value(query_input, "id").as_deref(),
+            Some(handle.find_input_dom_id().as_str())
+        );
+
+        if let NodeBlueprint::Element { attributes, .. } = query_input {
+            let on_input = attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::EventListener {
+                        event: EventType::Input,
+                        handler,
+                    } => Some(handler),
+                    _ => None,
+                })
+                .expect("query input listener");
+            let ev = Event::with_value(EventType::Input, "beta");
+            on_input(ev.clone());
+            assert!(ev.propagation_stopped.get(), "query Input must stop propagation");
+        }
+        assert_eq!(handle.with_editor(|ed| ed.search().query.clone()), "beta");
+        assert_eq!(handle.text(), initial);
+
+        let replace_input =
+            find_element(&tree, "data-find-input", "replace").expect("replace input");
+        if let NodeBlueprint::Element { attributes, .. } = replace_input {
+            let on_input = attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::EventListener {
+                        event: EventType::Input,
+                        handler,
+                    } => Some(handler),
+                    _ => None,
+                })
+                .expect("replace input listener");
+            let ev = Event::with_value(EventType::Input, "gamma");
+            on_input(ev.clone());
+            assert!(ev.propagation_stopped.get(), "replace Input must stop propagation");
+        }
+        assert_eq!(handle.with_editor(|ed| ed.search().replacement.clone()), "gamma");
+        assert_eq!(handle.text(), initial);
+    }
+
+    fn key_ev(k: &str) -> Event {
+        let mut ev = Event::new(EventType::KeyDown);
+        ev.key = k.to_string();
+        ev
+    }
+
+    #[test]
+    fn escape_closes_find_and_never_inserts_characters() {
+        let initial = "let a = 1;\n";
+        let mut ed = CodeEditor::new(initial, Language::Rust);
+        ed.open_find();
+        ed.decorations_mut().hover.visible = true;
+
+        assert!(ed.search().is_open);
+        assert!(ed.handle_key_event(&key_ev("Escape")));
+        assert!(!ed.search().is_open, "Escape must close open Find bar");
+        assert!(ed.decorations().hover.visible, "Find closes before hover");
+        assert!(ed.handle_key_event(&key_ev("Escape")));
+        assert!(!ed.decorations().hover.visible, "Next Escape hides hover");
+        assert_eq!(ed.text(), initial);
+
+        for k in ["Escape", "Esc", "\u{1b}"] {
+            ed.open_find();
+            assert!(ed.handle_key_event(&key_ev(k)));
+            assert!(!ed.search().is_open, "{k} must close open Find bar");
+            assert!(!ed.handle_key_event(&key_ev(k)));
+
+            let mut inp = Event::with_value(EventType::Input, k);
+            inp.key = k.to_string();
+            assert!(!ed.handle_input_event(&inp));
+        }
+        assert_eq!(ed.text(), initial);
+    }
+
+    fn cmd_key(k: &str, shift: bool) -> Event {
+        let mut ev = Event::new(EventType::KeyDown);
+        ev.key = k.to_string();
+        ev.ctrl_key = true;
+        ev.shift_key = shift;
+        ev
+    }
+
+    #[test]
+    fn undo_redo_steps_through_cursor_selection_and_edits() {
+        let mut ed = CodeEditor::new("abc\ndef\n", Language::PlainText);
+        let start = ed.cursors().primary().focus;
+        ed.handle_key_event(&cmd_key("a", false));
+        let selected = ed.cursors().all().to_vec();
+        assert!(!selected[0].is_collapsed());
+        ed.handle_key_event(&cmd_key("z", false));
+        assert_eq!(ed.cursors().primary().focus, start);
+        assert!(ed.cursors().primary().is_collapsed());
+        assert_eq!(ed.text(), "abc\ndef\n");
+        ed.redo();
+        assert_eq!(ed.cursors().all(), selected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod editor_ux_tests {
+    use super::*;
+    use crate::language::{
+        CodeAction, HoverInfo, SignatureHelp, SignatureInformation,
+    };
+
+    fn find_by_attr<'a>(
+        bp: &'a NodeBlueprint,
+        attr_key: &str,
+        attr_val: &str,
+    ) -> Option<&'a NodeBlueprint> {
+        match bp {
+            NodeBlueprint::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                if attributes.iter().any(|a| {
+                    matches!(a, Attribute::Property { key, value } if key == attr_key && value == attr_val)
+                }) {
+                    return Some(bp);
+                }
+                for child in children {
+                    if let Some(found) = find_by_attr(child, attr_key, attr_val) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            NodeBlueprint::Fragment(children) => {
+                for child in children {
+                    if let Some(found) = find_by_attr(child, attr_key, attr_val) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn count_attr(bp: &NodeBlueprint, attr_key: &str, attr_val: &str) -> usize {
+        match bp {
+            NodeBlueprint::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                let here = attributes.iter().any(|a| {
+                    matches!(a, Attribute::Property { key, value } if key == attr_key && value == attr_val)
+                }) as usize;
+                here + children
+                    .iter()
+                    .map(|c| count_attr(c, attr_key, attr_val))
+                    .sum::<usize>()
+            }
+            NodeBlueprint::Fragment(children) => children
+                .iter()
+                .map(|c| count_attr(c, attr_key, attr_val))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    fn collect_text(bp: &NodeBlueprint, out: &mut String) {
+        match bp {
+            NodeBlueprint::Text(s) => out.push_str(s),
+            NodeBlueprint::Element { children, .. } | NodeBlueprint::Fragment(children) => {
+                for c in children {
+                    collect_text(c, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_listener(bp: &NodeBlueprint, ev_type: EventType, ev: Event) -> Event {
+        if let NodeBlueprint::Element { attributes, .. } = bp {
+            let handler = attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::EventListener { event, handler } if *event == ev_type => {
+                        Some(handler)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {ev_type:?} listener"));
+            handler(ev.clone());
+        } else {
+            panic!("expected element node");
+        }
+        ev
+    }
+
+    fn classes_str(bp: &NodeBlueprint) -> String {
+        if let NodeBlueprint::Element { classes, .. } = bp {
+            classes.join(" ")
+        } else {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn hover_popup_renders_markdown_dedupes_title_scrolls_and_stops_propagation() {
+        let handle = CodeEditorHandle::new("let foo = 1;\n", Language::Rust);
+        handle.with_editor_mut(|ed| {
+            ed.decorations_mut().hover = HoverPopupState::show(
+                0,
+                4,
+                HoverInfo {
+                    title: "### `foo`".to_string(),
+                    markdown: "### `foo`\n## Details\nReturns `i32`.\n---\n```rust\nfn foo() -> i32 {}\n```".to_string(),
+                    range: None,
+                },
+            );
+        });
+
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+        let popup = find_by_attr(&tree, "data-editor-hover-popup", "true").expect("hover popup");
+        let cls = classes_str(popup);
+        assert!(cls.contains("max-h-[260px]"), "hover classes: {cls}");
+        assert!(cls.contains("overflow-y-auto"), "hover classes: {cls}");
+        assert!(cls.contains("select-text"), "hover classes: {cls}");
+
+        let mut text = String::new();
+        collect_text(popup, &mut text);
+        assert!(!text.contains("###"), "headings must not show raw ###: {text}");
+        assert!(!text.contains("```"), "fences must not show raw backticks: {text}");
+        assert!(!text.contains("---"), "hr must not render literal ---: {text}");
+        assert_eq!(
+            text.matches("foo").count(),
+            2,
+            "title + code example only, no duplicate heading: {text}"
+        );
+
+        assert_eq!(count_attr(popup, "data-hover-title", "true"), 1);
+        assert_eq!(count_attr(popup, "data-hover-heading", "true"), 1);
+        assert_eq!(count_attr(popup, "data-hover-inline-code", "true"), 1);
+        assert_eq!(count_attr(popup, "data-hover-hr", "true"), 1);
+        assert_eq!(count_attr(popup, "data-hover-code-block", "true"), 1);
+
+        let inline_code = find_by_attr(popup, "data-hover-inline-code", "true").unwrap();
+        let ic_cls = classes_str(inline_code);
+        assert!(
+            ic_cls.contains("w-fit") && ic_cls.contains("inline-flex"),
+            "inline code must not stretch full-width: {ic_cls}"
+        );
+
+        let code_block = find_by_attr(popup, "data-hover-code-block", "true").unwrap();
+        let cb_cls = classes_str(code_block);
+        assert!(cb_cls.contains("shrink-0") && cb_cls.contains("break-words") && !cb_cls.contains("overflow-x-auto"), "code block classes: {cb_cls}");
+        assert!(format!("{code_block:?}").contains("color: "), "code block should be syntax highlighted");
+
+        for ev_type in [EventType::MouseMove, EventType::MouseDown, EventType::Wheel] {
+            let ev = dispatch_listener(popup, ev_type, Event::new(ev_type));
+            assert!(ev.propagation_stopped.get(), "{ev_type:?} must stop propagation");
+        }
+    }
+
+    #[cfg(feature = "builtin-lsp")]
+    #[test]
+    fn lsp_hover_response_leaves_title_empty_and_renders_inline_rows() {
+        let val = serde_json::json!({
+            "contents": {
+                "kind": "markdown",
+                "value": "### param `ctx`\n---\nType: `Foo &`\n```cpp\nint x = 1;\n```"
+            }
+        });
+        let info = crate::lsp::protocol::parse_hover_response(&val, None, crate::lsp::PositionEncoding::Utf16)
+            .expect("parsed hover");
+        assert!(info.title.is_empty(), "LSP markup hover should leave title empty: {:?}", info.title);
+
+        let handle = CodeEditorHandle::new("int x = 1;\n", Language::Cpp);
+        handle.with_editor_mut(|ed| {
+            ed.decorations_mut().hover = HoverPopupState::show(0, 4, info);
+        });
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+        let popup = find_by_attr(&tree, "data-editor-hover-popup", "true").expect("hover popup");
+        assert_eq!(count_attr(popup, "data-hover-title", "true"), 0);
+        assert_eq!(count_attr(popup, "data-hover-heading", "true"), 1);
+        assert_eq!(count_attr(popup, "data-hover-inline-code", "true"), 2);
+
+        let heading = find_by_attr(popup, "data-hover-heading", "true").unwrap();
+        let h_cls = classes_str(heading);
+        assert!(
+            h_cls.contains("flex-row") && h_cls.contains("flex-wrap") && h_cls.contains("items-baseline"),
+            "heading must lay out inline spans horizontally: {h_cls}"
+        );
+        let mut h_txt = String::new();
+        collect_text(heading, &mut h_txt);
+        assert!(!h_txt.contains("###") && !h_txt.contains('`'), "heading text must be clean: {h_txt}");
+        assert!(h_txt.contains("param") && h_txt.contains("ctx"));
+
+        let cpp_block = find_by_attr(popup, "data-hover-code-lang", "cpp").expect("cpp code block");
+        assert!(format!("{cpp_block:?}").contains("color: "));
+    }
+
+    #[test]
+    fn signature_help_and_code_action_popups_stop_propagation() {
+        let handle = CodeEditorHandle::new("call(a, b)\n", Language::Rust);
+        handle.with_editor_mut(|ed| {
+            ed.decorations_mut().signature_help = SignatureHelpPopupState::show(
+                0,
+                5,
+                SignatureHelp {
+                    signatures: vec![SignatureInformation {
+                        label: "fn call(a: i32, b: i32)".to_string(),
+                        documentation: Some("Invokes call".to_string()),
+                        parameters: Vec::new(),
+                        active_parameter: Some(0),
+                    }],
+                    active_signature: 0,
+                    active_parameter: Some(0),
+                },
+            );
+            ed.decorations_mut().code_actions = CodeActionPopupState::open(
+                0,
+                0,
+                vec![CodeAction {
+                    title: "Fix call".to_string(),
+                    kind: "quickfix".to_string(),
+                    is_preferred: true,
+                    edits: Vec::new(),
+                }],
+            );
+        });
+
+        let tree = handle.render_interactive(&CodeEditorOptions::default());
+        let sh = find_by_attr(&tree, "data-editor-signature-help-popup", "true")
+            .expect("signature help popup");
+        let sh_cls = classes_str(sh);
+        assert!(sh_cls.contains("max-h-[240px]") && sh_cls.contains("overflow-y-auto") && sh_cls.contains("select-text"));
+        for ev_type in [EventType::MouseMove, EventType::MouseDown, EventType::Wheel] {
+            let ev = dispatch_listener(sh, ev_type, Event::new(ev_type));
+            assert!(ev.propagation_stopped.get(), "sig help {ev_type:?}");
+        }
+
+        let ca = find_by_attr(&tree, "data-editor-code-action-popup", "true")
+            .expect("code action popup");
+        for ev_type in [EventType::MouseMove, EventType::MouseDown, EventType::Wheel] {
+            let ev = dispatch_listener(ca, ev_type, Event::new(ev_type));
+            assert!(ev.propagation_stopped.get(), "code action {ev_type:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_hover_underlines_link_switches_to_pointer_and_clears_on_keyup_leave_blur() {
+        let handle = CodeEditorHandle::new("#include \"foo/bar.h\"\nlet alpha = 1;\n", Language::Cpp);
+        let reg = LanguageRegistry::new();
+        let opts = CodeEditorOptions {
+            language_registry: Some(reg),
+            ..Default::default()
+        };
+
+        let tree = handle.render_interactive(&opts);
+        let vp = find_by_attr(&tree, "data-editor-viewport", "true").expect("viewport");
+        assert!(classes_str(vp).contains("cursor-text"));
+
+        let (cw, lh) = handle.with_editor(|ed| (ed.char_width(), ed.line_height()));
+        let code_left = compute_gutter_width(&opts) + 10.0;
+
+        // Ctrl+MouseMove over `"foo/bar.h"`
+        let mut mv = Event::new(EventType::MouseMove);
+        mv.ctrl_key = true;
+        mv.offset_x = (code_left + 12.0 * cw) as f64;
+        mv.offset_y = (0.25 * lh) as f64;
+        dispatch_listener(vp, EventType::MouseMove, mv);
+        assert!(
+            handle.ui.ctrl_hover_link.get().is_some(),
+            "Ctrl+Hover should mark navigable link (cw={cw}, lh={lh}, code_left={code_left})"
+        );
+
+        let tree_linked = handle.render_interactive(&opts);
+        let vp_linked = find_by_attr(&tree_linked, "data-editor-viewport", "true").unwrap();
+        assert!(classes_str(vp_linked).contains("cursor-pointer"));
+        let row0 = find_by_attr(&tree_linked, "data-line-index", "0").unwrap();
+        assert!(classes_str(row0).contains("cursor-pointer"));
+        let dbg_tree = format!("{tree_linked:?}");
+        assert!(dbg_tree.contains("text-decoration: underline"), "Ctrl+Hover token must be underlined");
+
+        // KeyUp of Control clears link
+        let mut ku = Event::new(EventType::KeyUp);
+        ku.key = "Control".to_string();
+        dispatch_listener(&tree_linked, EventType::KeyUp, ku);
+        assert!(handle.ui.ctrl_hover_link.get().is_none(), "Control KeyUp clears link");
+
+        // Re-hover on line 1 (`alpha`) then test MouseLeave
+        let mut mv2 = Event::new(EventType::MouseMove);
+        mv2.ctrl_key = true;
+        mv2.offset_x = (code_left + 6.0 * cw) as f64;
+        mv2.offset_y = (1.25 * lh) as f64;
+        dispatch_listener(vp_linked, EventType::MouseMove, mv2);
+        assert!(handle.ui.ctrl_hover_link.get().is_some());
+        dispatch_listener(vp_linked, EventType::MouseLeave, Event::new(EventType::MouseLeave));
+        assert!(handle.ui.ctrl_hover_link.get().is_none(), "MouseLeave clears link");
+
+        // Re-hover then test Blur
+        let mut mv3 = Event::new(EventType::MouseMove);
+        mv3.ctrl_key = true;
+        mv3.offset_x = (code_left + 6.0 * cw) as f64;
+        mv3.offset_y = (1.25 * lh) as f64;
+        dispatch_listener(vp_linked, EventType::MouseMove, mv3);
+        assert!(handle.ui.ctrl_hover_link.get().is_some());
+        dispatch_listener(&tree_linked, EventType::Blur, Event::new(EventType::Blur));
+        assert!(handle.ui.ctrl_hover_link.get().is_none(), "Blur clears link");
+    }
+
+    #[test]
+    fn default_context_menu_opens_when_unoverridden_executes_actions_and_respects_override() {
+        let handle = CodeEditorHandle::new("let x = 1;\n", Language::Rust);
+        let opts = CodeEditorOptions::default();
+        let tree = handle.render_interactive(&opts);
+        let vp = find_by_attr(&tree, "data-editor-viewport", "true").unwrap();
+
+        let mut rclick = Event::new(EventType::MouseDown);
+        rclick.button = 2;
+        rclick.offset_x = 120.0;
+        rclick.offset_y = 12.0;
+        dispatch_listener(vp, EventType::MouseDown, rclick.clone());
+
+        let tree_menu = handle.render_interactive(&opts);
+        let menu = find_by_attr(&tree_menu, "data-editor-context-menu", "true")
+            .expect("built-in context menu should open");
+
+        let comment_btn = find_by_attr(menu, "data-context-menu-action", "toggle_line_comment")
+            .expect("toggle_line_comment item");
+        dispatch_listener(comment_btn, EventType::Click, Event::new(EventType::Click));
+        assert_eq!(handle.text(), "// let x = 1;\n");
+        let tree_after = handle.render_interactive(&opts);
+        assert!(find_by_attr(&tree_after, "data-editor-context-menu", "true").is_none());
+
+        // Host override prevents built-in context menu
+        let custom_called = Rc::new(std::cell::Cell::new(false));
+        let custom_called_c = Rc::clone(&custom_called);
+        let custom_opts = CodeEditorOptions {
+            on_context_menu: Some(Rc::new(move |_, _| custom_called_c.set(true))),
+            ..Default::default()
+        };
+        let tree_custom = handle.render_interactive(&custom_opts);
+        let vp_custom = find_by_attr(&tree_custom, "data-editor-viewport", "true").unwrap();
+        dispatch_listener(vp_custom, EventType::MouseDown, rclick);
+        assert!(custom_called.get());
+        let tree_custom_after = handle.render_interactive(&custom_opts);
+        assert!(find_by_attr(&tree_custom_after, "data-editor-context-menu", "true").is_none());
+    }
+
+    #[test]
+    fn ctrl_g_opens_goto_line_bar_jumps_and_closes_on_escape() {
+        let handle = CodeEditorHandle::new("line1\nline2\nline3 foo bar\nline4\n", Language::PlainText);
+        let opts = CodeEditorOptions::default();
+        let tree = handle.render_interactive(&opts);
+
+        let mut cg = Event::new(EventType::KeyDown);
+        cg.key = "g".to_string();
+        cg.ctrl_key = true;
+        dispatch_listener(&tree, EventType::KeyDown, cg);
+        assert!(handle.is_goto_line_open());
+
+        let tree_bar = handle.render_interactive(&opts);
+        assert!(find_by_attr(&tree_bar, "data-editor-goto-line-bar", "true").is_some());
+        let inp = find_by_attr(&tree_bar, "data-goto-line-input", "true").expect("goto input");
+        dispatch_listener(inp, EventType::Input, Event::with_value(EventType::Input, "3:5"));
+        let mut enter = Event::new(EventType::KeyDown);
+        enter.key = "Enter".to_string();
+        dispatch_listener(inp, EventType::KeyDown, enter);
+
+        assert!(!handle.is_goto_line_open());
+        assert_eq!(handle.with_editor(|ed| ed.cursors().primary().focus), Position::new(2, 4));
+
+        // Re-open and close with Escape on root
+        handle.open_goto_line();
+        assert!(handle.is_goto_line_open());
+        let mut esc = Event::new(EventType::KeyDown);
+        esc.key = "Escape".to_string();
+        dispatch_listener(&tree, EventType::KeyDown, esc);
+        assert!(!handle.is_goto_line_open());
+    }
+
+    #[cfg(all(feature = "builtin-lsp", unix))]
+    #[test]
+    fn diagnostics_revision_bumps_and_goto_definition_is_deferred_from_render() {
+        use std::os::unix::net::UnixStream;
+        use crate::diagnostics::{EditorDiagnostic, DiagnosticSeverity};
+        use crate::lsp::{write_lsp_message, LspClient, LspClientConfig, LspIoTransport};
+
+        let handle = CodeEditorHandle::new("fn main() {}\n", Language::Rust);
+        let r0 = handle.diagnostics_revision();
+        handle.with_editor_mut(|ed| {
+            ed.diagnostics_mut().set_external(vec![EditorDiagnostic {
+                start: Position::new(0, 0),
+                end: Position::new(0, 2),
+                severity: DiagnosticSeverity::Error,
+                message: "err".to_string(),
+                source: Some("test".to_string()),
+                code: None,
+            }]);
+        });
+        assert!(handle.diagnostics_revision() > r0);
+
+        let (mut server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+        let transport = LspIoTransport::from_streams(
+            Box::new(client_stream.try_clone().expect("clone reader")),
+            Box::new(client_stream),
+        );
+        let cfg = LspClientConfig {
+            language_id: LanguageId::new("rust"),
+            program: "mock-lsp".to_string(),
+            args: Vec::new(),
+            workspace_root: std::path::PathBuf::from("/tmp"),
+            initialization_options: serde_json::json!({}),
+            env: Vec::new(),
+            on_wakeup: None,
+        };
+        let client = LspClient::from_transport(cfg, transport);
+        handle.attach_lsp(client.clone(), "file:///main.rs", "rust");
+
+        let mut server_reader = std::io::BufReader::new(
+            server_stream.try_clone().expect("clone server reader"),
+        );
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(msg)) = crate::lsp::read_lsp_message(&mut server_reader) else {
+                    break;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match (method, id) {
+                    ("initialize", Some(id)) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "capabilities": {} }
+                        });
+                        let _ = write_lsp_message(&mut server_stream, &resp);
+                    }
+                    ("textDocument/definition", Some(id)) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": [{
+                                "uri": "file:///other.rs",
+                                "range": {
+                                    "start": { "line": 2, "character": 3 },
+                                    "end": { "line": 2, "character": 8 }
+                                }
+                            }]
+                        });
+                        let _ = write_lsp_message(&mut server_stream, &resp);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        client.request_definition("file:///main.rs", Position::new(0, 3));
+        let _ = srv.join();
+        // Yield briefly so reader_thread pushes LspEvent::Definition into rx_events
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // Prove that render_interactive NEVER synchronously invokes `on_goto_definition`
+        // (simulating an embedder actively holding a RefCell borrow during render).
+        let host_state = Rc::new(RefCell::new(0usize));
+        let host_cb = Rc::clone(&host_state);
+        let opts = CodeEditorOptions {
+            on_goto_definition: Some(Rc::new(move |_| {
+                *host_cb.borrow_mut() += 1;
+            })),
+            ..Default::default()
+        };
+        let _guard = host_state.borrow_mut();
+        let _ = handle.render_interactive(&opts);
+        drop(_guard);
+        assert_eq!(*host_state.borrow(), 0, "on_goto_definition must not fire synchronously during render");
+    }
+
+    #[cfg(all(feature = "builtin-lsp", unix))]
+    #[test]
+    fn stale_async_lsp_completion_response_is_discarded_when_cursor_moved() {
+        use std::os::unix::net::UnixStream;
+        use crate::lsp::{write_lsp_message, LspClient, LspClientConfig, LspIoTransport};
+
+        let handle = CodeEditorHandle::new("let alpha = beta;\n", Language::Rust);
+        handle.with_editor_mut(|ed| ed.set_cursor(Position::new(0, 6)));
+
+        let (mut server_stream, client_stream) = UnixStream::pair().expect("unix stream pair");
+        let transport = LspIoTransport::from_streams(
+            Box::new(client_stream.try_clone().expect("clone reader")),
+            Box::new(client_stream),
+        );
+        let cfg = LspClientConfig {
+            language_id: LanguageId::new("rust"),
+            program: "mock-lsp".to_string(),
+            args: Vec::new(),
+            workspace_root: std::path::PathBuf::from("/tmp"),
+            initialization_options: serde_json::json!({}),
+            env: Vec::new(),
+            on_wakeup: None,
+        };
+        let client = LspClient::from_transport(cfg, transport);
+        handle.attach_lsp(client.clone(), "file:///main.rs", "rust");
+
+        let mut server_reader = std::io::BufReader::new(
+            server_stream.try_clone().expect("clone server reader"),
+        );
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(msg)) = crate::lsp::read_lsp_message(&mut server_reader) else {
+                    break;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match (method, id) {
+                    ("initialize", Some(id)) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "capabilities": {} }
+                        });
+                        let _ = write_lsp_message(&mut server_stream, &resp);
+                    }
+                    ("textDocument/completion", Some(id)) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": [{ "label": "alpha_item", "kind": 6 }]
+                        });
+                        let _ = write_lsp_message(&mut server_stream, &resp);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        client.request_completion("file:///main.rs", Position::new(0, 6), None);
+        // Move cursor away before polling the completion response
+        handle.with_editor_mut(|ed| ed.set_cursor(Position::new(0, 14)));
+        let _ = srv.join();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let _ = handle.poll_intelligence(None);
+        assert!(
+            handle.with_editor(|ed| !ed.decorations().completion.visible),
+            "stale completion response for old cursor position must be discarded"
+        );
+    }
+
+    #[test]
+    fn inlay_hints_shift_caret_and_selection_x_coordinates() {
+        let line = "compute(10, 20)";
+        let hints = [
+            InlayHint {
+                line: 0,
+                col: 8,
+                label: "a: ".to_string(),
+                is_type: false,
+            },
+            InlayHint {
+                line: 0,
+                col: 12,
+                label: "b: ".to_string(),
+                is_type: false,
+            },
+        ];
+        let hint_refs: Vec<&InlayHint> = hints.iter().collect();
+        let nodes = build_themed_line_spans_ex(
+            line,
+            &[],
+            &EditorTheme::default(),
+            &[],
+            0,
+            &[(12, 15)],
+            None,
+            &[15],
+            &[],
+            &[],
+            &hint_refs,
+            22.0,
+            RenderWhitespace::Selection,
+            false,
+            13.0,
+            true,
+            "line",
+            None,
+        );
+
+        let w_a = crate::code_editor::inlay_hint_visual_width("a: ");
+        let w_b = crate::code_editor::inlay_hint_visual_width("b: ");
+        let pad_left = 10.0_f32;
+        let expected_caret_left = pad_left + measure_mono_prefix_width(line, 13.0) + w_a + w_b;
+        let expected_sel_left = pad_left + measure_mono_prefix_width(&line[..12], 13.0) + w_a + w_b;
+
+        let frag = NodeBlueprint::Fragment(nodes);
+        let caret = find_by_attr(&frag, "data-editor-caret-col", "15")
+            .expect("caret node");
+        let caret_style = if let NodeBlueprint::Element { attributes, .. } = caret {
+            attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::Property { key, value } if key == "style" => Some(value.as_str()),
+                    _ => None,
+                })
+                .unwrap()
+        } else {
+            panic!("expected element");
+        };
+        assert!(
+            caret_style.contains(&format!("left: {expected_caret_left:.2}px;")),
+            "expected caret left {expected_caret_left:.2}px in style: {caret_style}"
+        );
+
+        let sel = find_by_attr(&frag, "data-editor-selection", "12-15")
+            .expect("selection node");
+        let sel_style = if let NodeBlueprint::Element { attributes, .. } = sel {
+            attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::Property { key, value } if key == "style" => Some(value.as_str()),
+                    _ => None,
+                })
+                .unwrap()
+        } else {
+            panic!("expected element");
+        };
+        assert!(
+            sel_style.contains(&format!("left: {expected_sel_left:.2}px;")),
+            "expected selection left {expected_sel_left:.2}px in style: {sel_style}"
+        );
+    }
+}
+
+/// Test-support entry points (not part of the stable API).
+#[doc(hidden)]
+pub mod __test_support {
+    use super::*;
+
+    /// Renders a fenced hover code line exactly as the hover popup does.
+    pub fn hover_code_line(line: &str, lang_tag: &str) -> NodeBlueprint {
+        highlight_hover_code_line(line, lang_tag, &EditorTheme::default())
+    }
+
+    /// Renders one syntax-highlighted line (lexical tokens) with a caret at end-of-line.
+    #[cfg(feature = "builtin-syntax")]
+    pub fn highlighted_line_with_eol_caret(
+        line: &str,
+        lang: Language,
+        font_size: f32,
+    ) -> Vec<NodeBlueprint> {
+        let tokens = crate::syntax::SyntaxHighlighter::tokenize_line_lexical(line, lang);
+        build_themed_line_spans_ex(
+            line,
+            &tokens,
+            &EditorTheme::default(),
+            &[],
+            0,
+            &[],
+            None,
+            &[line.chars().count()],
+            &[],
+            &[],
+            &[],
+            22.0,
+            RenderWhitespace::Selection,
+            false,
+            font_size,
+            true,
+            "line",
+            None,
+        )
     }
 }

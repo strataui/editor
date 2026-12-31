@@ -956,6 +956,33 @@ impl LanguageRegistry {
     }
 
     /// Registers a completion (IntelliSense) provider for a language.
+    pub fn prepend_completion_provider(&self, provider: Arc<dyn CompletionProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .completion_providers
+            .entry(provider.language_id())
+            .or_default()
+            .insert(0, provider);
+    }
+
+    pub fn prepend_hover_provider(&self, provider: Arc<dyn HoverProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .hover_providers
+            .entry(provider.language_id())
+            .or_default()
+            .insert(0, provider);
+    }
+
+    pub fn prepend_definition_provider(&self, provider: Arc<dyn DefinitionProvider>) {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .definition_providers
+            .entry(provider.language_id())
+            .or_default()
+            .insert(0, provider);
+    }
+
     pub fn register_completion_provider(&self, provider: Arc<dyn CompletionProvider>) {
         let mut inner = self.inner.write().unwrap();
         inner

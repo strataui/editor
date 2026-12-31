@@ -28,6 +28,8 @@ pub enum Language {
     Shell,
     Html,
     PlainText,
+    /// Table-driven language extension covering 40+ additional built-in languages.
+    Generic(crate::generic_lang::GenericLang),
 }
 
 impl Language {
@@ -57,13 +59,21 @@ impl Language {
             "yml" | "yaml" => Self::Yaml,
             "toml" => Self::Toml,
             "xml" | "sdf" | "urdf" | "xacro" | "world" | "launch" | "svg" => Self::XmlSdf,
-            "c" | "h" | "cc" | "cpp" | "c++" | "cxx" | "hh" | "hpp" | "hxx" | "ino" => Self::Cpp,
+            "h" | "cc" | "cpp" | "c++" | "cxx" | "hh" | "hpp" | "hxx" | "ino" => Self::Cpp,
             "js" | "mjs" | "cjs" | "jsx" | "javascript" => Self::JavaScript,
             "ts" | "mts" | "cts" | "tsx" | "typescript" => Self::TypeScript,
             "md" | "markdown" | "mdx" => Self::Markdown,
-            "sh" | "bash" | "zsh" | "ksh" | "env" | "shell" | "console" => Self::Shell,
+            "sh" | "bash" | "zsh" | "ksh" | "shell" | "console" => Self::Shell,
             "html" | "htm" => Self::Html,
-            _ => Self::PlainText,
+            other => {
+                if let Some(g) = crate::generic_lang::GenericLang::from_extension(other)
+                    .or_else(|| crate::generic_lang::GenericLang::from_id(other))
+                {
+                    Self::Generic(g)
+                } else {
+                    Self::PlainText
+                }
+            }
         }
     }
 
@@ -72,8 +82,11 @@ impl Language {
         let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
         match base {
             "Cargo.lock" | "Cargo.toml" => return Self::Toml,
-            "Makefile" | "Dockerfile" | ".bashrc" | ".zshrc" | ".profile" => return Self::Shell,
+            ".bashrc" | ".zshrc" | ".profile" => return Self::Shell,
             _ => {}
+        }
+        if let Some(g) = crate::generic_lang::GenericLang::from_filename(base) {
+            return Self::Generic(g);
         }
         if let Some((_, ext)) = base.rsplit_once('.') {
             Self::from_extension(ext)
@@ -98,6 +111,14 @@ impl Language {
             Self::Shell => "Shell",
             Self::Html => "HTML",
             Self::PlainText => "Plain Text",
+            Self::Generic(g) => {
+                let idx = g.0 as usize;
+                if idx < crate::generic_lang::SPECS.len() {
+                    crate::generic_lang::SPECS[idx].name
+                } else {
+                    "Plain Text"
+                }
+            }
         }
     }
 
@@ -107,6 +128,16 @@ impl Language {
             Self::Rust | Self::Cpp | Self::JavaScript | Self::TypeScript => Some("//"),
             Self::Python | Self::Yaml | Self::Toml | Self::Shell => Some("#"),
             Self::XmlSdf | Self::Html | Self::Markdown | Self::Json | Self::PlainText => None,
+            Self::Generic(g) => {
+                let idx = g.0 as usize;
+                if idx < crate::generic_lang::SPECS.len()
+                    && !crate::generic_lang::SPECS[idx].line_comments.is_empty()
+                {
+                    Some(crate::generic_lang::SPECS[idx].line_comments[0])
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -117,6 +148,14 @@ impl Language {
             Self::XmlSdf | Self::Html | Self::Markdown => Some(("<!--", "-->")),
             Self::Python | Self::Yaml | Self::Toml | Self::Shell | Self::Json | Self::PlainText => {
                 None
+            }
+            Self::Generic(g) => {
+                let idx = g.0 as usize;
+                if idx < crate::generic_lang::SPECS.len() {
+                    crate::generic_lang::SPECS[idx].block_comment
+                } else {
+                    None
+                }
             }
         }
     }
@@ -138,13 +177,21 @@ impl Language {
             Self::Yaml => &["yml", "yaml"],
             Self::Toml => &["toml"],
             Self::XmlSdf => &["xml", "sdf", "urdf", "xacro", "world", "launch", "svg"],
-            Self::Cpp => &["cpp", "cc", "cxx", "hpp", "h", "hh", "hxx", "c", "c++", "ino"],
+            Self::Cpp => &["cpp", "cc", "cxx", "hpp", "h", "hh", "hxx", "c++", "ino"],
             Self::JavaScript => &["js", "mjs", "cjs", "jsx"],
             Self::TypeScript => &["ts", "mts", "cts", "tsx"],
             Self::Markdown => &["md", "markdown", "mdx"],
-            Self::Shell => &["sh", "bash", "zsh", "ksh", "env"],
+            Self::Shell => &["sh", "bash", "zsh", "ksh"],
             Self::Html => &["html", "htm"],
             Self::PlainText => &["txt"],
+            Self::Generic(g) => {
+                let idx = g.0 as usize;
+                if idx < crate::generic_lang::SPECS.len() {
+                    crate::generic_lang::SPECS[idx].exts
+                } else {
+                    &[]
+                }
+            }
         }
     }
 
@@ -164,6 +211,7 @@ impl Language {
             Self::Shell => "shell",
             Self::Html => "html",
             Self::PlainText => "plaintext",
+            Self::Generic(g) => g.spec().id,
         };
         crate::language::LanguageId::new(id)
     }
@@ -180,7 +228,8 @@ impl Language {
             .collect();
         cfg.filenames = match self {
             Self::Toml => vec!["Cargo.toml".to_string(), "Cargo.lock".to_string()],
-            Self::Shell => vec!["Makefile".to_string(), "Dockerfile".to_string()],
+            Self::Shell => vec![".bashrc".to_string(), ".zshrc".to_string(), ".profile".to_string()],
+            Self::Generic(g) => g.spec().files.iter().map(|s| (*s).to_string()).collect(),
             _ => Vec::new(),
         };
         cfg.line_comment = self.line_comment_prefix().map(str::to_string);
@@ -192,9 +241,9 @@ impl Language {
 }
 
 /// Registers all built-in syntax languages (including Tree-Sitter Rust, C/C++, Python, and
-/// JavaScript plus incremental multi-line lexers) onto `registry`.
+/// JavaScript plus incremental multi-line lexers across 50+ languages) onto `registry`.
 pub fn register_builtin_syntax_languages(registry: &crate::language::LanguageRegistry) {
-    let all = [
+    let base = [
         Language::Rust,
         Language::Cpp,
         Language::Python,
@@ -208,7 +257,10 @@ pub fn register_builtin_syntax_languages(registry: &crate::language::LanguageReg
         Language::Shell,
         Language::Html,
     ];
-    for lang in all {
+    for lang in base
+        .into_iter()
+        .chain(crate::generic_lang::GenericLang::all().map(Language::Generic))
+    {
         registry.register_language(
             lang.to_language_config(),
             std::sync::Arc::new(move || Box::new(SyntaxHighlighter::with_language(lang))),
@@ -371,14 +423,14 @@ fn classify_tree_sitter_kind(kind: &str, parent_kind: &str, text: &str) -> Token
 
         "if" | "else" | "elif" | "match" | "return" | "for" | "in" | "while" | "loop" | "do"
         | "break" | "continue" | "try" | "catch" | "except" | "finally" | "switch" | "case"
-        | "throw" | "raise" | "yield" | "await" | "with" | "pass" | "goto" | "co_await"
+        | "throw" | "raise" | "yield" | "await" | "with" | "pass" | "goto" | "co_await" | "import" | "export" | "from"
         | "co_return" | "co_yield" => TokenType::ControlFlow,
 
         "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "union" | "impl" | "trait" | "async"
         | "use" | "using" | "mod" | "crate" | "const" | "static" | "type" | "typedef"
         | "typename" | "template" | "namespace" | "where" | "as" | "ref" | "move" | "unsafe"
-        | "dyn" | "super" | "self" | "Self" | "function" | "var" | "import" | "export"
-        | "default" | "from" | "class" | "interface" | "extends" | "new" | "delete" | "this"
+        | "dyn" | "super" | "self" | "Self" | "function" | "var"
+        | "default" | "class" | "interface" | "extends" | "new" | "delete" | "this"
         | "typeof" | "instanceof" | "debugger" | "null" | "nullptr" | "undefined" | "None"
         | "def" | "lambda" | "assert" | "del" | "global" | "nonlocal" | "and" | "or" | "not"
         | "is" | "virtual" | "override" | "final" | "constexpr" | "consteval" | "constinit"
@@ -1067,6 +1119,7 @@ impl SyntaxHighlighter {
             Language::Rust | Language::JavaScript | Language::TypeScript => {
                 Self::scan_c_like_line(line, lang, entry_state)
             }
+            Language::Generic(g) => crate::generic_lang::scan_generic_line(line, g, entry_state),
             Language::PlainText => (Vec::new(), LineLexState::Normal),
         }
     }
@@ -2348,6 +2401,8 @@ impl SyntaxHighlighter {
                     "True" | "False"
                 ) {
                     TokenType::Boolean
+                } else if Self::is_control_flow_keyword(word, Language::Python) {
+                    TokenType::ControlFlow
                 } else if Self::is_keyword(word, Language::Python) {
                     TokenType::Keyword
                 } else if Self::is_type(word, Language::Python) {
@@ -2721,6 +2776,8 @@ impl SyntaxHighlighter {
                     TokenType::Macro
                 } else if word == "true" || word == "false" {
                     TokenType::Boolean
+                } else if Self::is_control_flow_keyword(word, lang) {
+                    TokenType::ControlFlow
                 } else if Self::is_keyword(word, lang) {
                     TokenType::Keyword
                 } else if Self::is_type(word, lang) {
@@ -2760,6 +2817,93 @@ impl SyntaxHighlighter {
         }
 
         (tokens, LineLexState::Normal)
+    }
+
+    fn is_control_flow_keyword(word: &str, lang: Language) -> bool {
+        match lang {
+            Language::Rust => matches!(
+                word,
+                "if" | "else"
+                    | "match"
+                    | "return"
+                    | "for"
+                    | "in"
+                    | "while"
+                    | "loop"
+                    | "break"
+                    | "continue"
+                    | "await"
+                    | "as"
+            ),
+            Language::TypeScript | Language::JavaScript => matches!(
+                word,
+                "if" | "else"
+                    | "return"
+                    | "for"
+                    | "while"
+                    | "do"
+                    | "switch"
+                    | "case"
+                    | "default"
+                    | "break"
+                    | "continue"
+                    | "try"
+                    | "catch"
+                    | "finally"
+                    | "throw"
+                    | "yield"
+                    | "await"
+                    | "import"
+                    | "export"
+                    | "from"
+                    | "as"
+            ),
+            Language::Python => matches!(
+                word,
+                "if" | "elif"
+                    | "else"
+                    | "for"
+                    | "in"
+                    | "while"
+                    | "return"
+                    | "break"
+                    | "continue"
+                    | "try"
+                    | "except"
+                    | "finally"
+                    | "raise"
+                    | "with"
+                    | "pass"
+                    | "yield"
+                    | "await"
+                    | "import"
+                    | "from"
+                    | "as"
+                    | "match"
+                    | "case"
+            ),
+            Language::Cpp => matches!(
+                word,
+                "if" | "else"
+                    | "for"
+                    | "while"
+                    | "do"
+                    | "switch"
+                    | "case"
+                    | "default"
+                    | "break"
+                    | "continue"
+                    | "return"
+                    | "goto"
+                    | "try"
+                    | "catch"
+                    | "throw"
+                    | "co_await"
+                    | "co_return"
+                    | "co_yield"
+            ),
+            _ => false,
+        }
     }
 
     fn is_keyword(word: &str, lang: Language) -> bool {
@@ -3812,6 +3956,81 @@ impl crate::language::SyntaxProvider for SyntaxHighlighter {
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod multi_lang_palette_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_filenames_and_extensions_for_new_languages() {
+        assert_eq!(Language::from_extension("go").to_language_id().as_str(), "go");
+        assert_eq!(Language::from_extension("css").to_language_id().as_str(), "css");
+        assert_eq!(Language::from_extension("sql").to_language_id().as_str(), "sql");
+        assert_eq!(Language::from_extension("lua").to_language_id().as_str(), "lua");
+        assert_eq!(Language::from_extension("zig").to_language_id().as_str(), "zig");
+        assert_eq!(Language::from_extension("diff").to_language_id().as_str(), "diff");
+        assert_eq!(
+            Language::from_filename("Dockerfile").to_language_id().as_str(),
+            "dockerfile"
+        );
+        assert_eq!(
+            Language::from_filename("Makefile").to_language_id().as_str(),
+            "makefile"
+        );
+        assert_eq!(
+            Language::from_filename("CMakeLists.txt").to_language_id().as_str(),
+            "cmake"
+        );
+        assert_eq!(
+            Language::from_filename(".env.production").to_language_id().as_str(),
+            "dotenv"
+        );
+
+        let reg = crate::language::LanguageRegistry::new();
+        register_builtin_syntax_languages(&reg);
+        assert_eq!(reg.detect_language("main.go").as_str(), "go");
+        assert_eq!(reg.detect_language("schema.sql").as_str(), "sql");
+        assert_eq!(reg.detect_language("main.zig").as_str(), "zig");
+        assert_eq!(reg.detect_language("Dockerfile").as_str(), "dockerfile");
+    }
+
+    #[test]
+    fn lexical_c_like_and_python_split_control_flow_and_keywords() {
+        let rust_toks = SyntaxHighlighter::tokenize_line_lexical(
+            "fn f() { if true { return } }",
+            Language::Rust,
+        );
+        assert_eq!(
+            rust_toks.iter().find(|t| t.text == "fn").unwrap().token_type,
+            TokenType::Keyword
+        );
+        assert_eq!(
+            rust_toks.iter().find(|t| t.text == "if").unwrap().token_type,
+            TokenType::ControlFlow
+        );
+        assert_eq!(
+            rust_toks.iter().find(|t| t.text == "return").unwrap().token_type,
+            TokenType::ControlFlow
+        );
+
+        let py_toks = SyntaxHighlighter::tokenize_line_lexical(
+            "def g(x): if x: return x",
+            Language::Python,
+        );
+        assert_eq!(
+            py_toks.iter().find(|t| t.text == "def").unwrap().token_type,
+            TokenType::Keyword
+        );
+        assert_eq!(
+            py_toks.iter().find(|t| t.text == "if").unwrap().token_type,
+            TokenType::ControlFlow
+        );
+        assert_eq!(
+            py_toks.iter().find(|t| t.text == "return").unwrap().token_type,
+            TokenType::ControlFlow
+        );
     }
 }
 

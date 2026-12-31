@@ -19,6 +19,8 @@ pub mod cursor;
 pub mod decorations;
 pub mod diagnostics;
 pub mod editor;
+#[cfg(feature = "builtin-syntax")]
+pub mod generic_lang;
 pub mod history;
 pub mod ime;
 pub mod intelligence;
@@ -103,6 +105,8 @@ pub use model::{BlockKind, BlockNode, Document, InlineMark, InlineSpan};
 pub use python_fallback::{register_python_fallback_provider, PythonFallbackProvider};
 pub use search::{FindReplaceState, SearchMatch};
 pub use soft_wrap::{logical_to_visual, visual_to_logical, wrap_logical_line, VisualLine};
+#[cfg(feature = "builtin-syntax")]
+pub use generic_lang::GenericLang;
 #[cfg(feature = "builtin-syntax")]
 pub use syntax::{register_builtin_syntax_languages, Language, LineLexState, SyntaxHighlighter};
 pub use theme::EditorTheme;

@@ -814,7 +814,10 @@ impl CodeEditor {
             "xml" => Language::XmlSdf,
             "markdown" => Language::Markdown,
             "shell" => Language::Shell,
-            _ => Language::PlainText,
+            "html" => Language::Html,
+            other => crate::generic_lang::GenericLang::from_id(other)
+                .map(Language::Generic)
+                .unwrap_or(Language::PlainText),
         }
     }
 
@@ -888,6 +891,66 @@ impl CodeEditor {
     }
 
     /// Mutably accesses the diagnostics collection (live syntax + external LSP diagnostics).
+    /// Returns `(line, start_col, end_col)` (char columns) of the navigable symbol, identifier,
+    /// or `#include` / `import` path under `pos` for Ctrl/Cmd+hover link affordances.
+    pub fn navigable_token_range_at(&self, pos: Position) -> Option<(usize, usize, usize)> {
+        let line: String = self.buffer.line(pos.line).map(|l| l.chars().collect())?;
+        let chars: Vec<char> = line.chars().collect();
+        if pos.col >= chars.len() {
+            return None;
+        }
+        // 1. Quoted / angle-bracket path in an import-like statement.
+        let is_open = |c: char| c == '"' || c == '\'' || c == '<';
+        let mut open = None;
+        for i in (0..=pos.col).rev() {
+            if is_open(chars[i]) {
+                open = Some(i);
+                break;
+            }
+            if chars[i] == ' ' || chars[i] == ';' {
+                break; // Paths contain no spaces.
+            }
+        }
+        if let Some(o) = open {
+            let close_ch = if chars[o] == '<' { '>' } else { chars[o] };
+            if pos.col > o {
+                if let Some(rel) = chars[o + 1..].iter().position(|&c| c == close_ch) {
+                    let close = o + 1 + rel;
+                    if pos.col < close {
+                        let head: String = chars[..o].iter().collect();
+                        let head = head.trim();
+                        let is_import = ["include", "import", "from", "require", "use", "mod"]
+                            .iter()
+                            .any(|kw| head.split_whitespace().any(|w| w.trim_start_matches('#') == *kw)
+                                || head.ends_with(kw));
+                        if is_import && close > o + 1 {
+                            return Some((pos.line, o + 1, close));
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Identifier / symbol under the pointer.
+        let is_id = |c: char| c.is_alphanumeric() || c == '_';
+        if !is_id(chars[pos.col]) {
+            return None;
+        }
+        let mut s = pos.col;
+        while s > 0 && is_id(chars[s - 1]) {
+            s -= 1;
+        }
+        let mut e = pos.col + 1;
+        while e < chars.len() && is_id(chars[e]) {
+            e += 1;
+        }
+        Some((pos.line, s, e))
+    }
+
+    /// Monotonic revision of the diagnostics collection (bumped on every change).
+    pub fn diagnostics_revision(&self) -> u64 {
+        self.diagnostics.revision()
+    }
+
     pub fn diagnostics_mut(&mut self) -> &mut DiagnosticCollection {
         &mut self.diagnostics
     }
@@ -898,6 +961,7 @@ impl CodeEditor {
         let line = pos.line.min(max_line);
         let col = pos.col.min(self.buffer.line_len(line));
         self.cursors.set_single(Position::new(line, col));
+        self.decorations.completion.close();
     }
 
     /// Replaces external/LSP diagnostics while preserving live syntax diagnostics.
@@ -976,9 +1040,45 @@ impl CodeEditor {
         self.char_width = char_width.max(4.0);
     }
 
+    /// Computes the horizontal visual X offset (relative to the code content start, excluding
+    /// gutter and left padding) for `(line, col)`, accounting for all preceding inlay hints.
+    pub fn col_to_x(&self, line: usize, col: usize) -> f32 {
+        let max_col = self.buffer.line_len(line);
+        let c = col.min(max_col);
+        let text_x = if let Some(line_str) = self.buffer.line(line) {
+            if line_str.is_ascii() && !line_str.as_bytes().contains(&b'\t') {
+                c as f32 * self.char_width
+            } else {
+                let end_byte = line_str
+                    .char_indices()
+                    .nth(c)
+                    .map(|(b, _)| b)
+                    .unwrap_or(line_str.len());
+                let cw = self.char_width.max(1.0);
+                let measured = measure_mono_text_width(&line_str[..end_byte], cw / 0.60);
+                if measured.is_finite() && measured > 0.0 {
+                    measured
+                } else {
+                    c as f32 * cw
+                }
+            }
+        } else {
+            c as f32 * self.char_width
+        };
+        let hint_x = if self.decorations.has_inlay_hints() {
+            let hints = self.decorations.inlay_hints_on_line(line);
+            inlay_width_offset_for_col(&hints, c, false, max_col)
+        } else {
+            0.0
+        };
+        text_x + hint_x
+    }
+
     pub fn max_scroll_top(&self) -> f32 {
         let visible_rows = self.visible_logical_lines().len().max(1) as f32;
-        (visible_rows * self.line_height - self.viewport_height).max(0.0)
+        // Bottom slack of two rows keeps the final line fully reachable even when the measured
+        // viewport overlaps chrome (horizontal scrollbar, status bar, sticky header).
+        (visible_rows * self.line_height + 2.0 * self.line_height - self.viewport_height).max(0.0)
     }
 
     /// Accesses the active cursors.
@@ -1843,7 +1943,10 @@ impl CodeEditor {
     pub fn undo(&mut self) {
         if let Some((restored, edits)) = self.history.undo_with_deltas(&mut self.buffer) {
             self.cursors = MultiCursor::from_selections(restored);
-            self.apply_syntax_edits_and_reparse(&edits);
+            if !edits.is_empty() {
+                self.apply_syntax_edits_and_reparse(&edits);
+            }
+            self.ensure_cursor_visible();
         }
     }
 
@@ -1851,7 +1954,10 @@ impl CodeEditor {
     pub fn redo(&mut self) {
         if let Some((restored, edits)) = self.history.redo_with_deltas(&mut self.buffer) {
             self.cursors = MultiCursor::from_selections(restored);
-            self.apply_syntax_edits_and_reparse(&edits);
+            if !edits.is_empty() {
+                self.apply_syntax_edits_and_reparse(&edits);
+            }
+            self.ensure_cursor_visible();
         }
     }
 
@@ -3530,8 +3636,29 @@ impl CodeEditor {
             visible[display_row.min(visible.len() - 1)]
         };
         let code_x = (rel_x - gutter_width + self.scroll_left).max(0.0);
-        let raw_col = (code_x / self.char_width.max(1.0)).round() as usize;
+        let cw = self.char_width.max(1.0);
         let max_col = self.buffer.line_len(line);
+        if !self.decorations.has_inlay_hints() {
+            let raw_col = (code_x / cw).round() as usize;
+            return Position::new(line, raw_col.min(max_col));
+        }
+        let hints = self.decorations.inlay_hints_on_line(line);
+        let mut cum_hint_w = 0.0_f32;
+        for hint in hints {
+            let h_col = hint.col.min(max_col);
+            let hint_start_x = h_col as f32 * cw + cum_hint_w;
+            let hint_w = inlay_hint_visual_width(&hint.label);
+            let hint_end_x = hint_start_x + hint_w;
+            if code_x < hint_start_x {
+                break;
+            }
+            if code_x < hint_end_x {
+                return Position::new(line, h_col);
+            }
+            cum_hint_w += hint_w;
+        }
+        let doc_x = (code_x - cum_hint_w).max(0.0);
+        let raw_col = (doc_x / cw).round() as usize;
         Position::new(line, raw_col.min(max_col))
     }
 
@@ -3540,6 +3667,26 @@ impl CodeEditor {
     /// `Shift+Alt+Drag` rectangular Column Box selection, and right-click cursor placement.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_pointer_down_ex(
+        &mut self,
+        rel_x: f32,
+        rel_y: f32,
+        detail: i32,
+        alt_key: bool,
+        shift_key: bool,
+        ctrl_or_meta: bool,
+        button: i16,
+        gutter_width: f32,
+    ) {
+        let before = self.cursors.all().to_vec();
+        self.decorations.completion.close();
+        self.handle_pointer_down_ex_inner(
+            rel_x, rel_y, detail, alt_key, shift_key, ctrl_or_meta, button, gutter_width,
+        );
+        let after = self.cursors.all().to_vec();
+        self.history.record_selection_change(before, after);
+    }
+
+    fn handle_pointer_down_ex_inner(
         &mut self,
         rel_x: f32,
         rel_y: f32,
@@ -3684,6 +3831,8 @@ impl CodeEditor {
         let prev_scroll = self.scroll_top;
         let prev_sels = self.cursors.all().to_vec();
         self.apply_pointer_drag(rel_x, rel_y, gutter_width);
+        let new_sels = self.cursors.all().to_vec();
+        self.history.record_selection_change(prev_sels.clone(), new_sels);
         (self.scroll_top - prev_scroll).abs() > f32::EPSILON || self.cursors.all() != prev_sels.as_slice()
     }
 
@@ -3735,15 +3884,24 @@ impl CodeEditor {
                 self.cursors.all_mut()[0] = sel;
             }
             PointerDragMode::Column { origin } => {
-                let code_x = (rel_x - gutter_width + self.scroll_left).max(0.0);
-                let target_col = (code_x / self.char_width.max(1.0)).round() as usize;
                 let min_line = origin.line.min(pos.line);
                 let max_line = origin.line.max(pos.line);
                 let mut sels = Vec::with_capacity(max_line - min_line + 1);
                 for line in min_line..=max_line {
                     let len = self.buffer.line_len(line);
                     let c_anchor = origin.col.min(len);
-                    let c_focus = target_col.min(len);
+                    let c_focus = if self.decorations.has_inlay_hints() {
+                        self.position_from_point(
+                            rel_x,
+                            line as f32 * self.line_height.max(1.0) - self.scroll_top + 1.0,
+                            gutter_width,
+                        )
+                        .col
+                    } else {
+                        let code_x = (rel_x - gutter_width + self.scroll_left).max(0.0);
+                        (code_x / self.char_width.max(1.0)).round() as usize
+                    }
+                    .min(len);
                     sels.push(Selection::range(
                         Position::new(line, c_anchor),
                         Position::new(line, c_focus),
@@ -3752,6 +3910,11 @@ impl CodeEditor {
                 self.cursors = MultiCursor::from_selections(sels);
             }
         }
+    }
+
+    /// Returns `true` while a pointer selection drag gesture is active.
+    pub fn is_pointer_dragging(&self) -> bool {
+        self.is_pointer_dragging
     }
 
     /// Ends a pointer drag gesture.
@@ -3927,15 +4090,28 @@ impl CodeEditor {
 
     /// Handles a W3C DOM `EventType::Input` event (e.g. atomic multi-character `ImeCommit`).
     pub fn handle_input_event(&mut self, e: &Event) -> bool {
-        if self.read_only {
+        if self.read_only || matches!(e.key.as_str(), "Escape" | "Esc" | "\u{1b}") {
             return false;
         }
-        let text = if !e.value.is_empty() {
+        let raw = if !e.value.is_empty() {
             e.value.as_str()
         } else if let Some(ref data) = e.data {
             data.as_str()
         } else {
             ""
+        };
+        let sanitized: String;
+        let text = if raw
+            .chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        {
+            raw
+        } else {
+            sanitized = raw
+                .chars()
+                .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .collect();
+            sanitized.as_str()
         };
         if text.is_empty() {
             return false;
@@ -3980,7 +4156,9 @@ impl CodeEditor {
             self.decorations.completion.close();
             return;
         }
-        if line_prefix.ends_with("->") {
+        if (typed_char.is_some() || self.decorations.completion.visible)
+            && line_prefix.ends_with("->")
+        {
             self.pending_intelligence_requests
                 .push(EditorIntelligenceRequest::Completion {
                     pos,
@@ -3988,7 +4166,9 @@ impl CodeEditor {
                 });
             return;
         }
-        if line_prefix.ends_with("::") {
+        if (typed_char.is_some() || self.decorations.completion.visible)
+            && line_prefix.ends_with("::")
+        {
             self.pending_intelligence_requests
                 .push(EditorIntelligenceRequest::Completion {
                     pos,
@@ -4028,12 +4208,15 @@ impl CodeEditor {
                 }
             }
             None => {
-                // Backspace / edit: keep or trigger completions while editing an identifier
-                if valid_ident {
-                    self.pending_intelligence_requests
-                        .push(EditorIntelligenceRequest::Completion { pos, trigger: None });
-                } else {
-                    self.decorations.completion.close();
+                // Backspace / edit: only refresh an already-visible completion popup,
+                // never open completions from scratch on Backspace.
+                if self.decorations.completion.visible {
+                    if valid_ident {
+                        self.pending_intelligence_requests
+                            .push(EditorIntelligenceRequest::Completion { pos, trigger: None });
+                    } else {
+                        self.decorations.completion.close();
+                    }
                 }
             }
             Some(_) => {
@@ -4045,6 +4228,23 @@ impl CodeEditor {
     /// Handles a W3C-compatible Strata [`Event`] keydown with full VS Code / Monaco coding keybindings.
     /// Returns `true` if the event was handled and mutated editor state.
     pub fn handle_key_event(&mut self, e: &Event) -> bool {
+        let before = self.cursors.all().to_vec();
+        let rev = self.edit_revision();
+        let handled = self.handle_key_event_inner(e);
+        let is_history_key = (e.ctrl_key || e.meta_key)
+            && matches!(e.key.as_str(), "z" | "Z" | "y" | "Y");
+        if handled
+            && !is_history_key
+            && self.edit_revision() == rev
+            && self.cursors.all() != before.as_slice()
+        {
+            let after = self.cursors.all().to_vec();
+            self.history.record_selection_change(before, after);
+        }
+        handled
+    }
+
+    fn handle_key_event_inner(&mut self, e: &Event) -> bool {
         let cmd = e.ctrl_key || e.meta_key;
         let key = e.key.as_str();
 
@@ -4193,16 +4393,19 @@ impl CodeEditor {
                     return true;
                 }
                 "ArrowLeft" if !e.alt_key => {
+                    self.decorations.completion.close();
                     self.move_word_left(e.shift_key);
                     self.ensure_cursor_visible();
                     return true;
                 }
                 "ArrowRight" if !e.alt_key => {
+                    self.decorations.completion.close();
                     self.move_word_right(e.shift_key);
                     self.ensure_cursor_visible();
                     return true;
                 }
                 "Home" if !e.alt_key => {
+                    self.decorations.completion.close();
                     let anchor = if e.shift_key {
                         self.cursors.primary().anchor
                     } else {
@@ -4214,6 +4417,7 @@ impl CodeEditor {
                     return true;
                 }
                 "End" if !e.alt_key => {
+                    self.decorations.completion.close();
                     let last_line = self.buffer.line_count().saturating_sub(1);
                     let end = Position::new(last_line, self.buffer.line_len(last_line));
                     let anchor = if e.shift_key {
@@ -4306,7 +4510,7 @@ impl CodeEditor {
                     self.accept_code_action();
                     return true;
                 }
-                "Escape" => {
+                "Escape" | "Esc" | "\u{1b}" => {
                     self.decorations.code_actions.close();
                     return true;
                 }
@@ -4328,7 +4532,7 @@ impl CodeEditor {
                     self.accept_completion();
                     return true;
                 }
-                "Escape" => {
+                "Escape" | "Esc" | "\u{1b}" => {
                     self.decorations.completion.close();
                     return true;
                 }
@@ -4343,17 +4547,17 @@ impl CodeEditor {
                     .push(EditorIntelligenceRequest::Definition { pos });
                 true
             }
-            "Escape" => {
+            "Escape" | "Esc" | "\u{1b}" => {
+                if self.search.is_open {
+                    self.close_find();
+                    return true;
+                }
                 if self.decorations.signature_help.visible {
                     self.decorations.signature_help.hide();
                     return true;
                 }
                 if self.decorations.hover.visible {
                     self.decorations.hover.hide();
-                    return true;
-                }
-                if self.search.is_open {
-                    self.close_find();
                     return true;
                 }
                 if self.cursors.count() > 1 {
@@ -4364,11 +4568,13 @@ impl CodeEditor {
                 false
             }
             "ArrowLeft" => {
+                self.decorations.completion.close();
                 self.move_left(e.shift_key);
                 self.ensure_cursor_visible();
                 true
             }
             "ArrowRight" => {
+                self.decorations.completion.close();
                 self.move_right(e.shift_key);
                 self.ensure_cursor_visible();
                 true
@@ -4384,20 +4590,24 @@ impl CodeEditor {
                 true
             }
             "Home" => {
+                self.decorations.completion.close();
                 self.move_to_line_start_smart(e.shift_key);
                 self.ensure_cursor_visible();
                 true
             }
             "End" => {
+                self.decorations.completion.close();
                 self.move_to_line_end(e.shift_key);
                 self.ensure_cursor_visible();
                 true
             }
             "PageUp" => {
+                self.decorations.completion.close();
                 self.page_up(e.shift_key);
                 true
             }
             "PageDown" => {
+                self.decorations.completion.close();
                 self.page_down(e.shift_key);
                 true
             }
@@ -4816,5 +5026,229 @@ fn expand_emmet_chain(parts: &[&str]) -> Option<String> {
         Some(single)
     } else {
         Some(vec![single; repeat].join("\n"))
+    }
+}
+
+/// Monospace character advance width in pixels using the registered `FONT_MONO` face.
+pub(crate) fn mono_char_width_at(font_size: f32) -> f32 {
+    let cw = strata_layout::measure_text_bounds_with_family(
+        "MMMMMMMMMM",
+        font_size,
+        1.0,
+        None,
+        true,
+        strata_primitives::AtomId::FONT_MONO,
+    )
+    .0 / 10.0;
+    if cw.is_finite() && cw > 2.0 {
+        cw
+    } else {
+        (font_size * 0.60).max(5.5)
+    }
+}
+
+/// Width in px of `text` laid out in the monospace face (`FONT_MONO`, no wrapping).
+pub(crate) fn measure_mono_text_width(text: &str, font_size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    if text.is_ascii() && !text.as_bytes().contains(&b'\t') {
+        return text.len() as f32 * mono_char_width_at(font_size);
+    }
+    strata_layout::measure_text_bounds_with_family(
+        text,
+        font_size,
+        1.0,
+        None,
+        true,
+        strata_primitives::AtomId::FONT_MONO,
+    )
+    .0
+}
+
+/// Visual pixel width of an inline inlay hint pill (`text-[11px] font-mono px-1 mx-0.5`).
+pub(crate) fn inlay_hint_visual_width(label: &str) -> f32 {
+    measure_mono_text_width(label, 11.0) + 12.0
+}
+
+/// Cumulative horizontal pixel width of inlay hints appearing before `col` (or at `col` when
+/// `include_at_col` is true and `col < line_chars`).
+pub(crate) fn inlay_width_offset_for_col(
+    inlay_hints: &[&crate::language::InlayHint],
+    col: usize,
+    include_at_col: bool,
+    line_chars: usize,
+) -> f32 {
+    let mut sum = 0.0_f32;
+    for hint in inlay_hints {
+        let h_col = hint.col.min(line_chars);
+        if h_col < col || (include_at_col && h_col == col && h_col < line_chars) {
+            sum += inlay_hint_visual_width(&hint.label);
+        }
+    }
+    sum
+}
+
+#[cfg(test)]
+mod completion_lifecycle_tests {
+    use super::*;
+    use crate::decorations::CompletionPopupState;
+    use crate::language::{CompletionItem, CompletionItemKind};
+
+    fn dummy_item(label: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.to_string(),
+            insert_text: label.to_string(),
+            kind: CompletionItemKind::Variable,
+            detail: None,
+            documentation: None,
+            sort_priority: 0,
+        }
+    }
+
+    fn key(k: &str, ctrl: bool) -> Event {
+        let mut ev = Event::new(strata_dom::EventType::KeyDown);
+        ev.key = k.to_string();
+        ev.ctrl_key = ctrl;
+        ev
+    }
+
+    fn open_popup(ed: &mut CodeEditor, line: usize, col: usize) {
+        ed.decorations_mut().completion =
+            CompletionPopupState::open(line, col, vec![dummy_item("foobar")]);
+        assert!(ed.decorations().completion.visible);
+    }
+
+    #[test]
+    fn cursor_navigation_clicks_and_set_cursor_dismiss_completion_popup() {
+        let mut ed = CodeEditor::new("alpha\nbeta\ngamma\n", Language::Rust);
+
+        // ArrowRight wrapping onto next line
+        ed.set_cursor(Position::new(0, 5));
+        open_popup(&mut ed, 0, 5);
+        assert!(ed.handle_key_event(&key("ArrowRight", false)));
+        assert_eq!(ed.cursors().primary().focus, Position::new(1, 0));
+        assert!(!ed.decorations().completion.visible, "ArrowRight wrap must close completion");
+
+        for k in ["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"] {
+            ed.set_cursor(Position::new(1, 2));
+            open_popup(&mut ed, 1, 2);
+            assert!(ed.handle_key_event(&key(k, false)));
+            assert!(
+                !ed.decorations().completion.visible,
+                "{k} must dismiss completion popup"
+            );
+        }
+
+        for k in ["ArrowLeft", "ArrowRight", "Home", "End"] {
+            ed.set_cursor(Position::new(1, 2));
+            open_popup(&mut ed, 1, 2);
+            assert!(ed.handle_key_event(&key(k, true)));
+            assert!(
+                !ed.decorations().completion.visible,
+                "Ctrl+{k} must dismiss completion popup"
+            );
+        }
+
+        open_popup(&mut ed, 1, 2);
+        ed.set_cursor(Position::new(0, 1));
+        assert!(!ed.decorations().completion.visible, "set_cursor must close completion");
+
+        open_popup(&mut ed, 0, 1);
+        ed.handle_pointer_down_ex(120.0, 20.0, 1, false, false, false, 0, 88.0);
+        assert!(!ed.decorations().completion.visible, "pointer click must close completion");
+    }
+
+    #[test]
+    fn backspace_never_opens_completion_from_scratch_only_refreshes_open_popup() {
+        let mut ed = CodeEditor::new("foo\nfoo->bar\n", Language::Rust);
+
+        // Backspace over identifier when popup is closed: must NOT queue completion
+        ed.set_cursor(Position::new(0, 3));
+        assert!(!ed.decorations().completion.visible);
+        assert!(ed.handle_key_event(&key("Backspace", false)));
+        assert!(!ed.decorations().completion.visible);
+        assert!(
+            ed.take_intelligence_requests()
+                .iter()
+                .all(|r| !matches!(r, EditorIntelligenceRequest::Completion { .. })),
+            "Backspace must not open completion popup from scratch on identifier"
+        );
+
+        // Backspace into `->` when popup is closed: must NOT queue completion
+        ed.set_cursor(Position::new(1, 6));
+        assert!(ed.handle_key_event(&key("Backspace", false)));
+        assert!(
+            ed.take_intelligence_requests()
+                .iter()
+                .all(|r| !matches!(r, EditorIntelligenceRequest::Completion { .. })),
+            "Backspace into `->` must not open completion popup from scratch"
+        );
+
+        // When completion IS visible, Backspace refreshes while identifier remains valid,
+        // then closes when prefix becomes empty.
+        ed.set_cursor(Position::new(0, 2));
+        open_popup(&mut ed, 0, 2);
+        assert!(ed.handle_key_event(&key("Backspace", false)));
+        let reqs = ed.take_intelligence_requests();
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                EditorIntelligenceRequest::Completion { pos, trigger: None }
+                    if *pos == Position::new(0, 1)
+            )),
+            "Backspace while popup open should refresh completion: {reqs:?}"
+        );
+        assert!(ed.handle_key_event(&key("Backspace", false)));
+        assert!(
+            !ed.decorations().completion.visible,
+            "Backspace to empty prefix must close open completion popup"
+        );
+    }
+
+    #[test]
+    fn inlay_hints_coordinate_mapping_and_hit_testing() {
+        let mut ed = CodeEditor::new("compute(10, 20)", Language::Rust);
+        ed.set_char_width(8.0);
+        ed.decorations_mut().set_inlay_hints(
+            "lsp",
+            vec![
+                crate::language::InlayHint {
+                    line: 0,
+                    col: 8,
+                    label: "a: ".to_string(),
+                    is_type: false,
+                },
+                crate::language::InlayHint {
+                    line: 0,
+                    col: 12,
+                    label: "b: ".to_string(),
+                    is_type: false,
+                },
+            ],
+        );
+
+        let cw = ed.char_width();
+        let w_a = inlay_hint_visual_width("a: ");
+        let w_b = inlay_hint_visual_width("b: ");
+        let gutter = 88.0_f32;
+
+        // Before hints
+        assert!((ed.col_to_x(0, 4) - 4.0 * cw).abs() < 0.01);
+        assert_eq!(ed.position_from_point(gutter + ed.col_to_x(0, 4), 5.0, gutter), Position::new(0, 4));
+
+        // Clicking directly on the first hint snaps to its anchor col (8)
+        let hint_a_mid = gutter + 8.0 * cw + w_a * 0.5;
+        assert_eq!(ed.position_from_point(hint_a_mid, 5.0, gutter), Position::new(0, 8));
+
+        // Between hints (col 10)
+        let x10 = ed.col_to_x(0, 10);
+        assert!((x10 - (10.0 * cw + w_a)).abs() < 0.01);
+        assert_eq!(ed.position_from_point(gutter + x10, 5.0, gutter), Position::new(0, 10));
+
+        // End of line (col 15) shifted by both hints
+        let x15 = ed.col_to_x(0, 15);
+        assert!((x15 - (15.0 * cw + w_a + w_b)).abs() < 0.01);
+        assert_eq!(ed.position_from_point(gutter + x15, 5.0, gutter), Position::new(0, 15));
     }
 }

@@ -15,6 +15,8 @@ pub enum EditOperation {
         end: Position,
         text: String,
     },
+    /// Pure cursor/selection navigation step (no buffer mutation).
+    SelectionChange,
 }
 
 /// A transactional unit of work containing one or more atomic operations.
@@ -120,6 +122,45 @@ impl HistoryStack {
         self.push_transaction(tx);
     }
 
+    /// Records a pure cursor/selection change. Consecutive continuous navigation steps made
+    /// within 500ms are coalesced into one undoable step.
+    pub fn record_selection_change(
+        &mut self,
+        before_cursors: Vec<Selection>,
+        after_cursors: Vec<Selection>,
+    ) {
+        if before_cursors == after_cursors {
+            return;
+        }
+        self.redo_stack.clear();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+
+        if let Some(last) = self.undo_stack.last_mut() {
+            let pure_nav = last.operations.len() == 1
+                && matches!(last.operations[0], EditOperation::SelectionChange);
+            if pure_nav
+                && now_ms.saturating_sub(last.timestamp_ms) < 500
+                && last.after_cursors == before_cursors
+            {
+                last.after_cursors = after_cursors;
+                last.timestamp_ms = now_ms;
+                if last.before_cursors == last.after_cursors {
+                    self.undo_stack.pop();
+                }
+                return;
+            }
+        }
+
+        self.push_transaction(EditorTransaction {
+            operations: vec![EditOperation::SelectionChange],
+            before_cursors,
+            after_cursors,
+            timestamp_ms: now_ms,
+        });
+    }
+
     /// Records a deletion operation.
     pub fn record_delete(
         &mut self,
@@ -191,6 +232,7 @@ impl HistoryStack {
                     buffer.insert_str(start.line, start.col, text);
                     edits.push(edit);
                 }
+                EditOperation::SelectionChange => {}
             }
         }
 
@@ -236,6 +278,7 @@ impl HistoryStack {
                     buffer.delete_range(start.line, start.col, end.line, end.col);
                     edits.push(edit);
                 }
+                EditOperation::SelectionChange => {}
             }
         }
 
@@ -253,5 +296,39 @@ impl HistoryStack {
     ) -> Option<(Vec<Selection>, Vec<tree_sitter::InputEdit>)> {
         self.redo_with_deltas(buffer)
             .map(|(sels, deltas)| (sels, deltas.iter().map(Into::into).collect()))
+    }
+}
+
+#[cfg(test)]
+mod selection_history_tests {
+    use super::*;
+
+    fn sel(l: usize, c: usize) -> Vec<Selection> {
+        vec![Selection::point(Position::new(l, c))]
+    }
+
+    #[test]
+    fn navigation_coalesces_and_undoes_cursor_only() {
+        let mut buf = LineBuffer::from_str("hello\nworld");
+        let mut h = HistoryStack::default();
+        h.record_selection_change(sel(0, 0), sel(0, 1));
+        h.record_selection_change(sel(0, 1), sel(0, 2));
+        h.record_selection_change(sel(0, 2), sel(0, 3));
+        assert!(h.can_undo());
+        let (restored, deltas) = h.undo_with_deltas(&mut buf).unwrap();
+        assert_eq!(restored, sel(0, 0));
+        assert!(deltas.is_empty());
+        assert!(!h.can_undo());
+        let (restored, deltas) = h.redo_with_deltas(&mut buf).unwrap();
+        assert_eq!(restored, sel(0, 3));
+        assert!(deltas.is_empty());
+        assert_eq!(buf.line(0).map(|l| l.to_string()), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn identical_selection_is_not_recorded() {
+        let mut h = HistoryStack::default();
+        h.record_selection_change(sel(0, 1), sel(0, 1));
+        assert!(!h.can_undo());
     }
 }

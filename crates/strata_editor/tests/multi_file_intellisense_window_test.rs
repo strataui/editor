@@ -90,31 +90,49 @@ fn test_central_language_server_manager_and_auto_trigger_intellisense() {
         })
         .collect();
 
-    // 1. C++: Backspacing `e` in `double` -> `doubl|` auto-triggers completion suggesting `double`!
+    // 1. C++: Backspacing `e` in `double` when closed does NOT open completions from scratch;
+    // when completion popup is already visible, Backspace refreshes completions suggesting `double`!
     handles[1].with_editor_mut(|ed| {
         ed.cursors_mut().set_single(Position::new(2, 26)); // right after `double` in `(double v`
         let mut bs = Event::new(EventType::KeyDown);
         bs.key = "Backspace".to_string();
         assert!(ed.handle_key_event(&bs));
+        assert!(
+            ed.take_intelligence_requests().is_empty(),
+            "Backspacing with closed popup must not open completion from scratch"
+        );
+
+        // When popup IS open (e.g. from typing `e` then backspacing `e`), Backspace refreshes completions
+        ed.decorations_mut().completion.visible = true;
+        let mut bs2 = Event::new(EventType::KeyDown);
+        bs2.key = "Backspace".to_string();
+        assert!(ed.handle_key_event(&bs2));
         let reqs = ed.take_intelligence_requests();
         assert!(
             !reqs.is_empty(),
-            "Backspacing inside an identifier must queue auto-completion"
+            "Backspacing inside an identifier while popup is visible must refresh completion"
         );
         let pos = ed.cursors().primary().focus;
         let items = registry.provide_completions(&LanguageId::new("cpp"), &ed.text(), pos);
         assert!(
             items.iter().any(|c| c.label == "double" && c.kind == CompletionItemKind::Keyword),
-            "Expected `double` keyword completion for `doubl` in C++: {items:?}"
+            "Expected `double` keyword completion for `doub` in C++: {items:?}"
         );
     });
 
-    // 2. TypeScript: Backspacing `n` in `function` -> `functio|` auto-triggers completion suggesting `function`!
+    // 2. TypeScript: Backspacing `n` in `function` with popup closed does not open completion;
+    // when visible, Backspacing refreshes completions suggesting `function`!
     handles[4].with_editor_mut(|ed| {
         ed.cursors_mut().set_single(Position::new(1, 15)); // right after `export function`
         let mut bs = Event::new(EventType::KeyDown);
         bs.key = "Backspace".to_string();
         assert!(ed.handle_key_event(&bs));
+        assert!(ed.take_intelligence_requests().is_empty());
+
+        ed.decorations_mut().completion.visible = true;
+        let mut bs2 = Event::new(EventType::KeyDown);
+        bs2.key = "Backspace".to_string();
+        assert!(ed.handle_key_event(&bs2));
         let reqs = ed.take_intelligence_requests();
         assert!(!reqs.is_empty());
         let pos = ed.cursors().primary().focus;
@@ -123,13 +141,15 @@ fn test_central_language_server_manager_and_auto_trigger_intellisense() {
             items
                 .iter()
                 .any(|c| c.label == "function" && c.kind == CompletionItemKind::Keyword),
-            "Expected `function` keyword completion for `functio` in TS: {items:?}"
+            "Expected `function` keyword completion for `functi` in TS: {items:?}"
         );
     });
 
-    // 3. Python: Backspacing `t` in `return err * dt` -> `d|` auto-triggers completion suggesting local param `dt`!
+    // 3. Python: Backspacing `t` in `return err * dt` with closed popup does not open completions;
+    // when visible (e.g. after typing), Backspace refreshes completions suggesting local param `dt`!
     handles[0].with_editor_mut(|ed| {
         ed.cursors_mut().set_single(Position::new(8, 19)); // right after `return err * dt`
+        ed.decorations_mut().completion.visible = true;
         let mut bs = Event::new(EventType::KeyDown);
         bs.key = "Backspace".to_string();
         assert!(ed.handle_key_event(&bs));
